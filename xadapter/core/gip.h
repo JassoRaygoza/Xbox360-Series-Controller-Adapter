@@ -78,6 +78,7 @@ struct gip_headset {
 	u32 sample_rate;
 	u16 fragment_size;
 	u16 flow_rate;
+	u64 next_negotiate_ms;
 	u64 next_power_ms;
 	u8 power_retries;
 	struct gip_chunk_buf in;

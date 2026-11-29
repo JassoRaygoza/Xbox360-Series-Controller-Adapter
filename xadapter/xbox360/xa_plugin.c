@@ -647,7 +647,10 @@ static void unlink_driver(void *arg)
 static void do_unload(void)
 {
 	xa_log("xa: unloading\n");
-	xa_audio_shutdown();
+	if (xa_audio_shutdown()) {
+		xa_log("xa: keeping driver loaded while render capture is registered\n");
+		return;
+	}
 	xa_usb_out_async(0);
 	g_usb.gone = 1; /* stop IN re-queue; in-flight transfers finish with done */
 	BARRIER();
@@ -857,7 +860,7 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 			if (gip_headset_streaming(gc))
 				streaming = true;
 		}
-		xa_audio_set_streaming(streaming);
+		streaming = xa_audio_update(streaming);
 		if (streaming) {
 			static u8 audio_frame[XA_AUDIO_PKT_FRAMES * 4u];
 
@@ -894,7 +897,7 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 		else
 			xa_sleep_ms(2);
 	}
-	xa_audio_set_streaming(false);
+	xa_audio_update(false);
 	xa_usb_out_async(0); /* back to synchronous for any teardown / next bring-up */
 	if (g_usb.broken)
 		xa_log("xa: a USB transfer timed out; waiting for the adapter to be re-plugged\n");
@@ -1012,7 +1015,6 @@ BODY u32 XaThreadC(void *context)
 	/* as a boot plugin we can be up before XAM or the drives: retry those */
 	for (unsigned int ms = 0; xa_xinput_init() == -XA_ENODEV && ms < BOOT_RETRY_MS; ms += 1000)
 		wait_ms(1000);
-	xa_audio_init();
 	for (unsigned int ms = 0; !load_all_firmware() && ms < BOOT_RETRY_MS; ms += 1000)
 		wait_ms(1000);
 	if (!load_all_firmware()) {
@@ -1040,6 +1042,7 @@ BODY u32 XaThreadC(void *context)
 		while (!g_usb.node || g_usb.gone) {
 			if (g_release)
 				do_release();
+			xa_audio_update(false);
 			wait_ms(10);
 		}
 		node = g_usb.node;
@@ -1063,8 +1066,10 @@ BODY u32 XaThreadC(void *context)
 			xa_dongle_stop(&g_dongle);
 		if (g_release)
 			do_release();
-		while (g_usb.node == node && !g_usb.gone)
+		while (g_usb.node == node && !g_usb.gone) {
+			xa_audio_update(false);
 			wait_ms(10);
+		}
 		if (g_xa.state != XA_REENUMERATING)
 			xa_log("xa: adapter removed\n");
 	}

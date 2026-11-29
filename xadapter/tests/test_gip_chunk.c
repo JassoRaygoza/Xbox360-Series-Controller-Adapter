@@ -45,6 +45,8 @@ int main(void) {
     assert(gc->identified && gc->gamepad);
 
     /* Simulate multi-chunk outbound AUTH2 from client 0 + simultaneous cid=1 IDENTIFY chunk */
+    const u8 headset_connected[] = { 0x03, 0x21, 0x01, 4, 0x80, 0, 0, 0 };
+    gip_rx(gc, headset_connected, sizeof(headset_connected));
     u8 big_hs[120];
     memset(big_hs, 0, sizeof(big_hs));
     big_hs[26] = 24;

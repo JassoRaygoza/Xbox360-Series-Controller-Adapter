@@ -2,16 +2,23 @@
 
 `xadapter/` contiene el controlador nativo para el Adaptador inalámbrico Xbox de Microsoft, con los cambios que capturan el audio del juego y lo envían a los audífonos conectados al mando. `wireless-input360/` contiene el plugin WirelessInput360 y el cliente ControllerTo360 para enviar los controles desde Windows por red.
 
-## Compilaciones de la USB
+## Compilaciones
 
 | Archivo en `dist/` | Uso |
 | --- | --- |
-| `xadapter/fast/Apps/xadapter/xa.xex` | Versión que estaba configurada en `launch.ini`, con control inalámbrico. El código correspondiente está en la etiqueta `usb-baseline`. |
-| `xadapter/audio/Apps/xadapter/xa.xex` | Versión experimental con audio estéreo de 48 kHz. En la USB se guardaba como `xa.audio-20261125.bak.xex`. Su código está en `main`. |
+| `xadapter/reconnect-audio/Apps/xadapter/xa.xex` | Compilación actual con reconexión, emparejamiento automático cuando el adaptador está libre y conexión en caliente de audífonos. |
+| `xadapter/fast/Apps/xadapter/xa.xex` | Compilación original de control inalámbrico que se cargaba desde la USB. Su código está en `usb-baseline`. |
+| `xadapter/audio/Apps/xadapter/xa.xex` | Primera compilación experimental con audio estéreo de 48 kHz. Se archivó desde `xa.audio-20261125.bak.xex`. |
 | `wireless-input360/baseline/WirelessInput360/WirelessInput360.xex` | Plugin de control por red conservado en la USB. Su código está en `usb-baseline`. |
 | `wireless-input360/guide-safe/WirelessInput360/WirelessInput360.GuideSafe.xex` | Variante del plugin de control por red con el ajuste del botón Guía. Su código está en `main`. |
 
-Los cuatro archivos coinciden con sus originales de la USB. Sus huellas SHA-256 están en [dist/SHA256SUMS](dist/SHA256SUMS). La versión con audio se conservó como respaldo. Queda pendiente comprobar la reproducción de audio en la consola.
+Las cuatro compilaciones históricas coinciden con los originales de la USB. Todas las huellas SHA-256 están en [dist/SHA256SUMS](dist/SHA256SUMS). La compilación actual pasó las pruebas de reconexión y detección de audífonos en el PC. Queda pendiente verificarla con el mando y los audífonos en la consola.
+
+## Reconexión y audífonos
+
+- Si el mando se apaga, el controlador libera su sesión al recibir el aviso de apagado o después de 15 segundos sin tráfico. Un mando ya emparejado puede asociarse de nuevo al encenderse.
+- Al volver de la PC, pon el mando en modo de emparejamiento. Cuando el adaptador no tiene otros mandos conectados sigue anunciándose en su canal después de la ventana inicial. Con otro mando conectado, el botón del adaptador abre la ventana de emparejamiento.
+- El audio de los audífonos se activa al conectar el cable al mando y completar la negociación. Al desconectar el cable o apagar el mando, el plugin deja de capturar el audio de la consola.
 
 ## Compilar
 

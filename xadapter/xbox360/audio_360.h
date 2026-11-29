@@ -10,14 +10,11 @@
 #define XA_AUDIO_RATE 48000u
 #define XA_AUDIO_PKT_FRAMES 384u /* 8 ms @ 48 kHz = 1536 bytes S16_LE stereo */
 
-/* Register XAudio render driver client and initialize wakeup event. Returns 0 or -err. */
-int xa_audio_init(void);
+/* Keep render capture registered only while a negotiated headset needs it. */
+bool xa_audio_update(bool wanted);
 
-/* Unregister render capture before module unload/release. */
-void xa_audio_shutdown(void);
-
-/* Enable/disable ring population and reset read cursor when starting. */
-void xa_audio_set_streaming(bool active);
+/* Unregister render capture before module unload/release. Returns 0 or -err. */
+int xa_audio_shutdown(void);
 
 /* Number of 48 kHz stereo frames currently buffered for TX. */
 u32 xa_audio_avail(void);

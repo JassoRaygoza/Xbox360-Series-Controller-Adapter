@@ -20,6 +20,7 @@
 #define RENDER_CHANNELS 6u
 #define RENDER_STRIDE 256u
 #define AUDIO_RING_FRAMES 4096u /* power of two (~85 ms capacity) */
+#define AUDIO_ROUTE_RETRY_MS 1000u
 
 struct render_mec_client {
 	u32 callback;
@@ -53,6 +54,7 @@ static volatile u32 g_nonzero_cbs;
 static volatile u32 g_cap_other_ret;
 static volatile u32 g_test_frames;
 static u32 g_test_phase;
+static u64 g_next_route_retry_ms;
 
 /* One full 500 Hz period at 48 kHz (amplitude ~4096 = -18 dBFS, no FPU needed). */
 static const s16 k_sine_96[96] = {
@@ -122,7 +124,7 @@ __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
 	long cap_ret;
 
 	(void)context;
-	if (!handle || !pCaptureFrame)
+	if (!g_streaming || !handle)
 		return;
 	cap_ret = pCaptureFrame(handle, g_render_buf);
 	if ((s32)cap_ret < 0) {
@@ -187,14 +189,11 @@ __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
 		KeSetEvent((KEVENT *)&g_audio_event, 1, 0);
 }
 
-int xa_audio_init(void)
+static int register_capture(void)
 {
 	HANDLE krnl = NULL;
 	void *handle = NULL;
 	long st;
-
-	if (g_mec_handle)
-		return 0;
 
 	/* SynchronizationEvent (1): auto-resets atomically on KeWaitForSingleObject wakeup */
 	memset(&g_audio_event, 0, sizeof(g_audio_event));
@@ -206,8 +205,8 @@ int xa_audio_init(void)
 	XexGetProcedureAddress(krnl, ORD_XAudioRegisterRenderDriverClient, (void **)&pRegisterMec);
 	XexGetProcedureAddress(krnl, ORD_XAudioUnregisterRenderDriverClient, (void **)&pUnregisterMec);
 	XexGetProcedureAddress(krnl, ORD_XAudioCaptureRenderDriverFrame, (void **)&pCaptureFrame);
-	if (!pRegisterMec || !pCaptureFrame) {
-		xa_log("audio: krnl ordinals 800/802 unavailable (%p/%p)\n", pRegisterMec, pCaptureFrame);
+	if (!pRegisterMec || !pUnregisterMec || !pCaptureFrame) {
+		xa_log("audio: kernel render capture exports unavailable\n");
 		return -XA_ENODEV;
 	}
 
@@ -225,34 +224,54 @@ int xa_audio_init(void)
 	return 0;
 }
 
-void xa_audio_shutdown(void)
+int xa_audio_shutdown(void)
 {
 	void *handle = g_mec_handle;
+	long status;
 
 	g_streaming = 0;
+	g_test_frames = 0;
 	BARRIER();
+	if (!handle)
+		return 0;
+	status = pUnregisterMec(handle);
+	if (status < 0) {
+		xa_log("audio: render capture unregister failed: %08x\n", (u32)status);
+		return -XA_EIO;
+	}
 	g_mec_handle = NULL;
 	BARRIER();
-	if (handle && pUnregisterMec)
-		pUnregisterMec(handle);
-	KeSetEvent((KEVENT *)&g_audio_event, 1, 0);
+	return 0;
 }
 
-void xa_audio_set_streaming(bool active)
+bool xa_audio_update(bool wanted)
 {
-	u32 on = active ? 1u : 0u;
+	u64 now = xa_now_ms();
 
-	if (g_streaming == on)
-		return;
-	if (!on) {
-		g_streaming = 0;
-		BARRIER();
-		return;
+	if (!wanted) {
+		if (!g_mec_handle) {
+			g_next_route_retry_ms = 0;
+		} else if (g_streaming || now >= g_next_route_retry_ms) {
+			g_next_route_retry_ms = xa_audio_shutdown() ? now + AUDIO_ROUTE_RETRY_MS : 0;
+		}
+		return false;
+	}
+	if (g_streaming)
+		return true;
+	if (!g_mec_handle) {
+		if (now < g_next_route_retry_ms)
+			return false;
+		if (register_capture()) {
+			g_next_route_retry_ms = now + AUDIO_ROUTE_RETRY_MS;
+			return false;
+		}
 	}
 	/* Start from clean cursor so stale buffers never play on plug-in */
+	g_next_route_retry_ms = 0;
 	g_read = g_write;
 	BARRIER();
 	g_streaming = 1;
+	return true;
 }
 
 u32 xa_audio_avail(void)

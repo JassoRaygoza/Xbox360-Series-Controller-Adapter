@@ -11,6 +11,7 @@
 #define XA_DONGLE_PAIRING_TIMEOUT_MS 60000
 #define XA_DONGLE_PAIR_HOME_DWELL_MS 4000
 #define XA_DONGLE_PAIR_SCAN_INTERVAL_MS 800
+#define XA_DONGLE_CLIENT_TIMEOUT_MS 15000
 
 /* IN endpoints and the buffer size each needs */
 #define XA_DONGLE_LEN_CMD_PKT 0x0654
@@ -29,6 +30,8 @@ struct xa_client {
 	u8 address[ETH_ALEN];
 	bool encryption_enabled;
 	bool active; /* has sent data since it associated */
+	bool disconnected; /* GIP reported that the controller shut down */
+	u64 last_rx;
 	void *priv;  /* owned by the protocol layer */
 };
 
@@ -46,10 +49,13 @@ struct xa_dongle {
 	struct xa_client *clients[XA_DONGLE_MAX_CLIENTS];
 	int client_count;
 
-	bool pairing;
+	bool pairing; /* timed window opened at boot or with the adapter button */
+	bool pairing_advertised;
+	bool pairing_beacon_dirty;
 	bool no_scan; /* testing: stay on the starting channel while pairing */
 	bool no_led;  /* testing: never send the LED command */
 	u64 pairing_until;
+	u64 next_pairing_update;
 	u64 last_wlan_rx;
 	u64 next_scan;
 	u8 scan_idx;

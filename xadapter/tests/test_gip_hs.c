@@ -10,7 +10,8 @@
 
 int xa_debug = 2;
 void xa_log(const char *fmt, ...) { (void)fmt; }
-u64 xa_now_ms(void) { return 1000; }
+static u64 clock_ms = 1000;
+u64 xa_now_ms(void) { return clock_ms; }
 void xa_sleep_ms(unsigned int ms) { (void)ms; }
 int xa_random(void *buf, int len) { memset(buf, 0x42, len); return 0; }
 
@@ -69,6 +70,8 @@ int main(void) {
     gc->identified = true;
     gc->gamepad = true;
     gc->auth.done = true;
+    gip_poll(gc);
+    assert(sent_cnt == 0 && !gip_headset_streaming(gc));
 
     /* cid=1 ANNOUNCE (cmd=02, opt=0x21 (INTERNAL|1), seq=1, len=28) */
     u8 ann[4 + 28] = { 0x02, 0x21, 0x01, 28 };
@@ -116,6 +119,40 @@ int main(void) {
     u8 unplug[8] = { 0x03, 0x21, 0x05, 4, 0x00, 0, 0, 0 };
     gip_rx(gc, unplug, sizeof(unplug));
     assert(!gip_headset_streaming(gc) && !gc->hs.present);
+
+    /* Old packets from the detached headset must not re-open the audio path. */
+    gip_rx(gc, id, sizeof(id));
+    gip_rx(gc, fmt_ack, sizeof(fmt_ack));
+    gip_rx(gc, vol_ack, sizeof(vol_ack));
+    assert(!gc->hs.identified && !gip_headset_streaming(gc));
+
+    /* A late plug-in can start with STATUS and no ANNOUNCE. Retry a lost IDENTIFY. */
+    u8 connected[] = { 0x03, 0x21, 0x06, 4, 0x80, 0, 0, 0 };
+    int sent_before = sent_cnt;
+    gip_rx(gc, connected, sizeof(connected));
+    assert(gc->hs.present && sent_cnt == sent_before + 1 && last_buf[0] == 0x04);
+    gip_poll(gc);
+    assert(sent_cnt == sent_before + 1);
+    clock_ms += 1000;
+    gip_poll(gc);
+    assert(sent_cnt == sent_before + 2 && last_buf[0] == 0x04);
+    gip_rx(gc, id, sizeof(id));
+    assert(!gip_headset_streaming(gc) && last_buf[0] == 0x08);
+    sent_before = sent_cnt;
+    clock_ms += 1000;
+    gip_poll(gc);
+    assert(sent_cnt == sent_before + 1 && last_buf[0] == 0x08);
+    gip_rx(gc, fmt_ack, sizeof(fmt_ack));
+    gip_rx(gc, vol_ack, sizeof(vol_ack));
+    gip_poll(gc);
+    assert(gip_headset_streaming(gc));
+
+    /* Controller power-off drops the headset and schedules transport teardown. */
+    u8 power_off[] = { 0x03, 0x20, 0x07, 4, 0x00, 0, 0, 0 };
+    gip_rx(gc, power_off, sizeof(power_off));
+    assert(xc.disconnected && !gip_headset_streaming(gc));
+    gip_rx(gc, connected, sizeof(connected));
+    assert(!gc->hs.present);
 
     gip_client_free(gc);
     printf("HOST_ASAN_TEST_OK\n");

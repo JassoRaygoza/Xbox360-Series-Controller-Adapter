@@ -61,6 +61,7 @@ enum gip_audio_control {
 #define GIP_HS_PID_CHAT 0x0111
 #define GIP_HS_POWER_MAX_RETRIES 6
 #define GIP_HS_POWER_DELAY_MS 500
+#define GIP_HS_NEGOTIATE_RETRY_MS 1000
 
 static const u32 gip_audio_rates[17] = {
 	0,     8000,  8000,  12000, 12000, 16000, 16000, 20000, 20000,
@@ -607,11 +608,18 @@ static int hs_suggest_format(struct gip_client *gc, u8 fmt_in, u8 fmt_out)
 		u8 pkt[3] = { GIP_AUD_CTRL_FORMAT, fmt_in, fmt_out };
 		err = send_cmd(gc, 1, GIP_CMD_AUDIO_CONTROL, GIP_OPT_INTERNAL, pkt, sizeof(pkt));
 	}
-	if (!err) {
-		gc->hs.fmt_in = fmt_in;
-		gc->hs.fmt_out = fmt_out;
-	}
+	gc->hs.fmt_in = fmt_in;
+	gc->hs.fmt_out = fmt_out;
+	gc->hs.next_negotiate_ms = xa_now_ms() + GIP_HS_NEGOTIATE_RETRY_MS;
 	return err;
+}
+
+static int hs_request_identify(struct gip_client *gc, u64 now)
+{
+	if (gc->hs.identified || now < gc->hs.next_negotiate_ms)
+		return 0;
+	gc->hs.next_negotiate_ms = now + GIP_HS_NEGOTIATE_RETRY_MS;
+	return send_cmd(gc, 1, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, NULL, 0);
 }
 
 static int hs_handle_announce(struct gip_client *gc, const u8 *data, u32 len)
@@ -621,16 +629,14 @@ static int hs_handle_announce(struct gip_client *gc, const u8 *data, u32 len)
 	if (len != 28)
 		return -XA_EINVAL;
 
-	if (!hs->present) {
+	if (!hs->vendor && !hs->product) {
 		hs->present = true;
 		hs->vendor = get_le16(data + 8);
 		hs->product = get_le16(data + 10);
 		xa_log("gip: client %d headset %04x:%04x attached\n", gc->xc->wcid,
 		       hs->vendor, hs->product);
 	}
-	if (hs->identified)
-		return 0;
-	return send_cmd(gc, 1, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, NULL, 0);
+	return hs_request_identify(gc, xa_now_ms());
 }
 
 static int hs_handle_identify(struct gip_client *gc, const u8 *data, u32 len)
@@ -640,7 +646,7 @@ static int hs_handle_identify(struct gip_client *gc, const u8 *data, u32 len)
 	u32 blen, off;
 	u8 count, sel_in = 0, sel_out = 0;
 
-	if (len < 32 || hs->identified)
+	if (len < 32 || !hs->present || hs->identified)
 		return 0;
 
 	blen = len - 16;
@@ -675,7 +681,8 @@ static int hs_handle_identify(struct gip_client *gc, const u8 *data, u32 len)
 				u8 f_in = base[off + i * 2];
 				u8 f_out = base[off + i * 2 + 1];
 
-				if (i == 0 || f_out == GIP_AUD_FORMAT_48KHZ_STEREO) {
+				if (f_out && f_out <= GIP_AUD_FORMAT_48KHZ_STEREO &&
+				    (!sel_out || f_out == GIP_AUD_FORMAT_48KHZ_STEREO)) {
 					sel_in = f_in;
 					sel_out = f_out;
 					if (f_out == GIP_AUD_FORMAT_48KHZ_STEREO)
@@ -692,6 +699,9 @@ static int hs_handle_identify(struct gip_client *gc, const u8 *data, u32 len)
 	xa_log("gip: client %d headset format cap in=%02x out=%02x\n",
 	       gc->xc->wcid, sel_in, sel_out);
 	hs->chat_headset = (hs->vendor == 0x045e && hs->product == GIP_HS_PID_CHAT);
+	hs->fmt_in = sel_in;
+	hs->fmt_out = sel_out;
+	hs->next_negotiate_ms = xa_now_ms() + GIP_HS_NEGOTIATE_RETRY_MS;
 
 	/* Put headset in idle/sleep first, then suggest audio format (matches xone) */
 	{
@@ -709,6 +719,8 @@ static int hs_handle_audio_ctrl(struct gip_client *gc, const u8 *data, u32 len)
 	struct gip_headset *hs = &gc->hs;
 	u8 sub;
 
+	if (!hs->present || !hs->identified || !hs->is_headset || !hs->fmt_out)
+		return 0;
 	if (len < 2)
 		return -XA_EINVAL;
 
@@ -726,11 +738,11 @@ static int hs_handle_audio_ctrl(struct gip_client *gc, const u8 *data, u32 len)
 				return -XA_EINVAL;
 			ack_in = data[1];
 			ack_out = data[2];
-			if (ack_in != hs->fmt_in || ack_out != hs->fmt_out)
-				return hs_suggest_format(gc, ack_in, ack_out);
 		}
 		if (!ack_out || ack_out > GIP_AUD_FORMAT_48KHZ_STEREO)
 			return -XA_EINVAL;
+		if (sub == GIP_AUD_CTRL_FORMAT && (ack_in != hs->fmt_in || ack_out != hs->fmt_out))
+			return hs_suggest_format(gc, ack_in, ack_out);
 
 		hs->channels = 2u - (ack_out & 1u);
 		hs->sample_rate = gip_audio_rates[ack_out];
@@ -773,6 +785,8 @@ static int hs_handle_audio_samples(struct gip_client *gc, const u8 *data, u32 le
 {
 	struct gip_headset *hs = &gc->hs;
 
+	if (!hs->present || !hs->audio_ready)
+		return 0;
 	if (len < 2)
 		return -XA_EINVAL;
 	if (!hs->got_vol_or_rx)
@@ -787,19 +801,31 @@ static int hs_handle_status(struct gip_client *gc, const u8 *data, u32 len)
 {
 	if (len < 4)
 		return -XA_EINVAL;
-	if (!(data[0] & GIP_STATUS_CONNECTED) && (gc->hs.present || gc->hs.identified)) {
-		xa_log("gip: client %d headset unplugged\n", gc->xc->wcid);
+	if (!(data[0] & GIP_STATUS_CONNECTED)) {
+		if (gc->hs.present)
+			xa_log("gip: client %d headset unplugged\n", gc->xc->wcid);
 		hs_reset(gc);
+		return 0;
 	}
-	return 0;
+	gc->hs.present = true;
+	return hs_request_identify(gc, xa_now_ms());
 }
 
 static void hs_poll(struct gip_client *gc, u64 now)
 {
 	struct gip_headset *hs = &gc->hs;
 
-	if (!gc->auth.done || !hs->audio_ready || hs->active)
+	if (!gc->auth.done || !hs->present || hs->active)
 		return;
+	if (!hs->identified) {
+		hs_request_identify(gc, now);
+		return;
+	}
+	if (!hs->audio_ready) {
+		if (hs->fmt_out && now >= hs->next_negotiate_ms)
+			hs_suggest_format(gc, hs->fmt_in, hs->fmt_out);
+		return;
+	}
 
 	if (hs->power_retries > 0 &&
 	    (hs->got_vol_or_rx || hs->power_retries >= GIP_HS_POWER_MAX_RETRIES)) {
@@ -828,7 +854,7 @@ static void hs_poll(struct gip_client *gc, u64 now)
 
 bool gip_headset_streaming(const struct gip_client *gc)
 {
-	return gc && gc->auth.done && gc->hs.active &&
+	return gc && gc->auth.done && gc->hs.present && gc->hs.active &&
 	       gc->hs.fragment_size > 0 && gc->hs.fragment_size <= GIP_AUDIO_MAX_FRAGMENT;
 }
 
@@ -978,8 +1004,9 @@ static int handle_status(struct gip_client *gc, const u8 *data, u32 len)
 	if (len < 4)
 		return -XA_EINVAL;
 
-	if (!(data[0] & GIP_STATUS_CONNECTED) && gc->identified) {
+	if (!(data[0] & GIP_STATUS_CONNECTED)) {
 		xa_log("gip: client %d turned off\n", gc->xc->wcid);
+		gc->xc->disconnected = true;
 		reset_session(gc);
 		if (gc->ops && gc->ops->gone)
 			gc->ops->gone(gc);
@@ -1195,7 +1222,7 @@ static int process_pkt(struct gip_client *gc, u8 cid, struct gip_header *hdr, co
 
 void gip_rx(struct gip_client *gc, const u8 *data, int len)
 {
-	while (len > GIP_HDR_MIN_LENGTH) {
+	while (!gc->xc->disconnected && len > GIP_HDR_MIN_LENGTH) {
 		struct gip_header hdr;
 		int hdr_len = decode_header(&hdr, data, len);
 		int err;

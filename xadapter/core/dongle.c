@@ -18,35 +18,50 @@ static int set_led(struct xa_dongle *dongle, enum xa_mt_led_mode mode)
 	return xa_mt_set_led_mode(&dongle->mt, mode);
 }
 
-int xa_dongle_set_pairing(struct xa_dongle *dongle, bool enable)
+static int update_pairing_beacon(struct xa_dongle *dongle, u64 now)
 {
+	bool advertise = dongle->pairing || !dongle->client_count;
 	int err;
 
-	if (dongle->pairing == enable)
+	if ((!dongle->pairing_beacon_dirty && dongle->pairing_advertised == advertise) ||
+	    now < dongle->next_pairing_update)
 		return 0;
+	err = xa_mt_set_pairing(&dongle->mt, advertise);
+	if (err) {
+		dongle->next_pairing_update = now + XA_DONGLE_PAIR_SCAN_INTERVAL_MS;
+		return err;
+	}
+	dongle->next_pairing_update = 0;
+	dongle->pairing_advertised = advertise;
+	dongle->pairing_beacon_dirty = false;
+	return 0;
+}
+
+int xa_dongle_set_pairing(struct xa_dongle *dongle, bool enable)
+{
+	u64 now = xa_now_ms();
+
+	if (dongle->pairing == enable) {
+		if (enable)
+			dongle->pairing_until = now + XA_DONGLE_PAIRING_TIMEOUT_MS;
+		return update_pairing_beacon(dongle, now);
+	}
 
 	/* Stay anchored on home_channel when pairing starts or stops without clients. */
 	if (!dongle->client_count && dongle->home_channel &&
 	    dongle->mt.channel != dongle->home_channel) {
-		if (!xa_mt_switch_channel(&dongle->mt, dongle->home_channel))
+		if (!xa_mt_switch_channel(&dongle->mt, dongle->home_channel)) {
 			dongle->mt.channel = dongle->home_channel;
+			dongle->pairing_beacon_dirty = true;
+		}
 	}
 
-	err = xa_mt_set_pairing(&dongle->mt, enable);
-	if (err)
-		return err;
-
-	err = set_led(dongle, enable ? XA_MT_LED_BLINK :
-			      dongle->client_count ? XA_MT_LED_ON : XA_MT_LED_OFF);
-	if (err)
-		return err;
-
-	xa_log("dongle: pairing %s\n", enable ? "on" : "off");
 	dongle->pairing = enable;
+	set_led(dongle, enable ? XA_MT_LED_BLINK :
+			      dongle->client_count ? XA_MT_LED_ON : XA_MT_LED_OFF);
+	xa_log("dongle: pairing window %s\n", enable ? "open" : "closed");
 
 	if (enable) {
-		u64 now = xa_now_ms();
-
 		dongle->pairing_until = now + XA_DONGLE_PAIRING_TIMEOUT_MS;
 		dongle->last_wlan_rx = now;
 		dongle->next_scan = now + XA_DONGLE_PAIR_HOME_DWELL_MS;
@@ -56,7 +71,7 @@ int xa_dongle_set_pairing(struct xa_dongle *dongle, bool enable)
 				dongle->scan_idx = i;
 	}
 
-	return 0;
+	return update_pairing_beacon(dongle, now);
 }
 
 static void pairing_scan(struct xa_dongle *dongle, u64 now)
@@ -72,12 +87,17 @@ static void pairing_scan(struct xa_dongle *dongle, u64 now)
 
 	dongle->scan_idx = (dongle->scan_idx + 1) % XA_MT_NUM_CHANNELS;
 	chan = &dongle->mt.channels[dongle->scan_idx];
-	if (!xa_mt_switch_channel(&dongle->mt, chan))
+	if (!xa_mt_switch_channel(&dongle->mt, chan)) {
 		dongle->mt.channel = chan;
+		dongle->pairing_beacon_dirty = true;
+		update_pairing_beacon(dongle, now);
+	}
 	if (xa_debug)
 		xa_log("dongle: pairing scan on channel %u\n", chan->index);
 	dongle->last_wlan_rx = now;
 }
+
+static int remove_client(struct xa_dongle *dongle, u8 wcid);
 
 void xa_dongle_poll(struct xa_dongle *dongle)
 {
@@ -98,26 +118,26 @@ void xa_dongle_poll(struct xa_dongle *dongle)
 		dongle->next_rx_check = now + 2000;
 	}
 
-	if (!dongle->pairing)
-		return;
+	for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
+		struct xa_client *client = dongle->clients[i];
 
-	if (now >= dongle->pairing_until) {
-		xa_dongle_set_pairing(dongle, false);
-		return;
+		if (client && (client->disconnected ||
+		    now - client->last_rx >= XA_DONGLE_CLIENT_TIMEOUT_MS))
+			remove_client(dongle, client->wcid);
 	}
-
-	if (now >= dongle->next_scan && !dongle->no_scan)
+	if (dongle->pairing && now >= dongle->pairing_until)
+		xa_dongle_set_pairing(dongle, false);
+	if (dongle->pairing && now >= dongle->next_scan && !dongle->no_scan)
 		pairing_scan(dongle, now);
+	update_pairing_beacon(dongle, now);
 }
-
-static int remove_client(struct xa_dongle *dongle, u8 wcid);
 
 void xa_dongle_stop(struct xa_dongle *dongle)
 {
 	for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++)
 		if (dongle->clients[i])
 			remove_client(dongle, i + 1);
-	xa_dongle_set_pairing(dongle, false);
+	dongle->pairing = false;
 	set_led(dongle, XA_MT_LED_OFF);
 	xa_mt_stop_radio(&dongle->mt);
 }
@@ -137,8 +157,9 @@ int xa_dongle_start(struct xa_dongle *dongle)
 		return err;
 
 	dongle->home_channel = dongle->mt.channel;
-	/* the radio comes up with pairing off, which keeps paired controllers out */
-	return xa_dongle_set_pairing(dongle, true);
+	/* Try the boot pairing window, then stay discoverable on the home channel when idle. */
+	xa_dongle_set_pairing(dongle, true);
+	return 0;
 }
 
 /* ---- clients ---------------------------------------------------------------------- */
@@ -155,7 +176,8 @@ static int add_client(struct xa_dongle *dongle, const u8 *addr)
 			continue;
 
 		/* silent since: it never got our association response */
-		if (!client->active) {
+		if (!client->active && !client->disconnected &&
+		    xa_now_ms() - client->last_rx < XA_DONGLE_CLIENT_TIMEOUT_MS) {
 			if (xa_debug)
 				xa_log("dongle: client %d asks again, resending the response\n",
 				       client->wcid);
@@ -179,20 +201,23 @@ static int add_client(struct xa_dongle *dongle, const u8 *addr)
 		return -XA_ENOMEM;
 	client->dongle = dongle;
 	client->wcid = i + 1;
+	client->last_rx = xa_now_ms();
 	memcpy(client->address, addr, ETH_ALEN);
 
 	err = xa_mt_associate_client(&dongle->mt, client->wcid, addr);
-	if (!err && !dongle->pairing)
-		err = set_led(dongle, XA_MT_LED_ON);
 	if (err) {
+		xa_mt_remove_client(&dongle->mt, client->wcid);
 		free(client);
 		return err;
 	}
+	if (!dongle->pairing)
+		set_led(dongle, XA_MT_LED_ON);
 
 	xa_log("dongle: client %d associated (%02x:%02x:%02x:%02x:%02x:%02x)\n",
 	       client->wcid, addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
 	dongle->clients[i] = client;
 	dongle->client_count++;
+	dongle->home_channel = dongle->mt.channel;
 	if (dongle->ops && dongle->ops->client_added)
 		dongle->ops->client_added(client);
 	return 0;
@@ -229,6 +254,8 @@ static int pair_client(struct xa_dongle *dongle, const u8 *addr)
 	if (err)
 		return err;
 
+	/* Keep the channel that received the request until the controller associates. */
+	dongle->home_channel = dongle->mt.channel;
 	return xa_dongle_set_pairing(dongle, false);
 }
 
@@ -340,12 +367,17 @@ static void process_frame(struct xa_dongle *dongle, const u8 *frame, int len,
 	switch (fc & (IEEE80211_FCTL_FTYPE | IEEE80211_FCTL_STYPE)) {
 	case IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA:
 		if (wcid && wcid <= XA_DONGLE_MAX_CLIENTS && dongle->clients[wcid - 1]) {
-			dongle->clients[wcid - 1]->active = true;
+			struct xa_client *client = dongle->clients[wcid - 1];
+
+			if (client->disconnected || memcmp(client->address, frame + 10, ETH_ALEN))
+				break;
+			client->active = true;
+			client->last_rx = xa_now_ms();
 			dongle->home_channel = dongle->mt.channel;
 			if (dongle->pairing)
-				dongle->last_wlan_rx = xa_now_ms();
+				dongle->last_wlan_rx = client->last_rx;
 			if (dongle->ops && dongle->ops->client_data)
-				dongle->ops->client_data(dongle->clients[wcid - 1], body, body_len);
+				dongle->ops->client_data(client, body, body_len);
 		}
 		break;
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ:
@@ -358,12 +390,22 @@ static void process_frame(struct xa_dongle *dongle, const u8 *frame, int len,
 		add_client(dongle, frame + 10);
 		break;
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC:
-		remove_client(dongle, wcid);
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DEAUTH:
+		for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
+			struct xa_client *client = dongle->clients[i];
+
+			if (client && !memcmp(client->address, frame + 10, ETH_ALEN)) {
+				remove_client(dongle, client->wcid);
+				break;
+			}
+		}
 		break;
 	case IEEE80211_FTYPE_MGMT | XA_MT_WLAN_RESERVED:
 		if (body_len < 2 || body[0] != XA_MT_WLAN_RESERVED)
 			break;
 		if (body[1] == XA_MT_CLIENT_PAIR_REQ) {
+			if (!ether_addr_is_valid(frame + 10) || dongle->rx_corrupt)
+				break;
 			if (dongle->pairing)
 				dongle->last_wlan_rx = xa_now_ms();
 			pair_client(dongle, frame + 10);
