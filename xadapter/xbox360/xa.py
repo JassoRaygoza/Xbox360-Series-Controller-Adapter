@@ -45,7 +45,7 @@ OFF_AUDIO, OFF_DIAGNOSTICS = 228, 264
 OFF_AUDIO_BUFFER = 308
 OFF_AUDIO_PROFILES, OFF_AUDIO_MODE_COMMAND = 320, 332
 AUDIO_PROFILES = {"auto": 0, "stereo": 1, "binaural": 2}
-PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "audio-profiles", "status-address.txt")
+PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "audio-continuity", "status-address.txt")
 OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
@@ -302,9 +302,12 @@ def health_lines(status):
     return lines
 
 
-def set_audio_profile(x, addr, mode):
-    header = x.u32s(addr, 2)
-    if not header or header[0] != STATUS_MAGIC or header[1] < 4:
+def set_audio_profile(x, addresses, mode):
+    for addr in addresses:
+        header = x.u32s(addr, 2)
+        if header and header[0] == STATUS_MAGIC and header[1] >= 4:
+            break
+    else:
         raise SystemExit("Start the Xbox with the audio profiles build before changing the mode.")
     selected = AUDIO_PROFILES[mode]
     reply = x.setu32(addr + OFF_AUDIO_MODE_COMMAND, selected + 1)
@@ -321,7 +324,7 @@ def set_audio_profile(x, addr, mode):
 
 def diagnostic_addresses():
     addresses = [status_addr(read_only=True)]
-    for build in ("audio-buffering", "recovery-diagnostics"):
+    for build in ("audio-profiles", "audio-buffering", "recovery-diagnostics"):
         path = os.path.join(os.path.dirname(os.path.dirname(PACKAGED_STATUS)), build, "status-address.txt")
         try:
             with open(path, encoding="ascii") as address:
@@ -445,7 +448,7 @@ def main():
     elif step == "audio":
         if len(sys.argv) != 3 or sys.argv[2] not in AUDIO_PROFILES:
             raise SystemExit("usage: xa.py audio auto|stereo|binaural")
-        set_audio_profile(Xbdm(), status_addr(read_only=True), sys.argv[2])
+        set_audio_profile(Xbdm(), diagnostic_addresses(), sys.argv[2])
     elif step in ("watch", "status"):
         addresses = diagnostic_addresses()
         secs = float(sys.argv[2]) if len(sys.argv) > 2 else (0 if step == "status" else 120)

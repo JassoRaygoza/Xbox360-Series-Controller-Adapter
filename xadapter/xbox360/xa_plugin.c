@@ -661,6 +661,7 @@ static int load_all_firmware(void)
 static void set_audio_mode(enum xa_audio_mode mode)
 {
 	g_xa.audio_mode = mode;
+	xa_audio_retry_spatial();
 	xa_log("audio: profile %s\n", xa_audio_mode_name(mode));
 }
 

@@ -67,7 +67,7 @@ class StatusTests(unittest.TestCase):
 
     def test_reject_audio_profile_on_older_driver(self):
         with self.assertRaises(SystemExit):
-            xa.set_audio_profile(Memory(3), 0, "binaural")
+            xa.set_audio_profile(Memory(3), [0], "binaural")
 
     def test_set_audio_profile_on_supported_driver(self):
         class ProfileMemory(Memory):
@@ -85,7 +85,7 @@ class StatusTests(unittest.TestCase):
 
         xbox = ProfileMemory(4)
         with redirect_stdout(StringIO()):
-            xa.set_audio_profile(xbox, 0, "binaural")
+            xa.set_audio_profile(xbox, [0x1000, 0], "binaural")
         self.assertEqual(xbox.command, 3)
 
 

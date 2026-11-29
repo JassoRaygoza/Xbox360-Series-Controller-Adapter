@@ -38,7 +38,10 @@ int xa_audio_shutdown(void);
 /* Read one 8 ms packet while keeping a reserve for uneven capture callbacks. */
 bool xa_audio_next_packet(u8 *stereo, u8 *binaural, enum xa_audio_mode mode, bool *spatial);
 
-/* Wait until at least 384 frames are available or timeout_ms elapses. */
+/* Allow binaural rendering again after an explicit profile selection. */
+void xa_audio_retry_spatial(void);
+
+/* Wait until a packet can be read while keeping the reserve, or timeout_ms elapses. */
 void xa_audio_wait(u32 timeout_ms);
 
 /* Snapshot diagnostics: cb_calls, registered (0/1), dropped frames. */

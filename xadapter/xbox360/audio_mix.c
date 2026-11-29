@@ -1,10 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "audio_mix.h"
+
+struct xa_hrtf_tap {
+	s16 center, front_mid, front_side, surround_mid, surround_side;
+};
+
 #include "audio_kemar.h"
 
 #define UNITY_GAIN 32768u
 #define FULL_BLEND 256u
 #define SURROUND_HOLD_PACKETS 30u
+#define SPATIAL_CHECK_FRAMES 8u
 
 static const char *const mode_name[] = { "auto", "stereo", "binaural" };
 
@@ -53,19 +59,28 @@ static bool has_surround(struct xa_audio_mix *mix, const struct xa_pcm_frame *fr
 
 static void spatial_sample(const struct xa_pcm_frame *history, s32 bass, s32 *out)
 {
-	int64_t left = 0, right = 0;
+	int64_t mid = 0, side = 0;
 
-	for (unsigned tap = 0; tap < XA_HRTF_TAPS; tap++) {
-		const s32 *in = (history - tap)->channel;
-		int64_t center = (int64_t)in[XA_PCM_C] * k_center[tap];
+	/* Sum and difference filters share the work between ears. The generator
+	 * checks the accumulator bound for each short block of taps. */
+	for (unsigned block = 0; block < XA_HRTF_TAPS; block += XA_HRTF_BLOCK) {
+		s32 block_mid = 0, block_side = 0;
+		for (unsigned i = block; i < block + XA_HRTF_BLOCK; i++) {
+			const s32 *in = (history - i)->channel;
+			const struct xa_hrtf_tap *tap = &k_hrtf[i];
 
-		left += center + (int64_t)in[XA_PCM_L] * k_front_near[tap] + (int64_t)in[XA_PCM_R] * k_front_far[tap]
-			       + (int64_t)in[XA_PCM_LS] * k_surround_near[tap] + (int64_t)in[XA_PCM_RS] * k_surround_far[tap];
-		right += center + (int64_t)in[XA_PCM_R] * k_front_near[tap] + (int64_t)in[XA_PCM_L] * k_front_far[tap]
-				+ (int64_t)in[XA_PCM_RS] * k_surround_near[tap] + (int64_t)in[XA_PCM_LS] * k_surround_far[tap];
+			block_mid += in[XA_PCM_C] * tap->center
+				   + (in[XA_PCM_L] + in[XA_PCM_R]) * tap->front_mid
+				   + (in[XA_PCM_LS] + in[XA_PCM_RS]) * tap->surround_mid;
+			block_side += (in[XA_PCM_L] - in[XA_PCM_R]) * tap->front_side
+				    + (in[XA_PCM_LS] - in[XA_PCM_RS]) * tap->surround_side;
+		}
+		mid += block_mid;
+		side += block_side;
 	}
-	out[0] = (s32)(left >> 14) + bass;
-	out[1] = (s32)(right >> 14) + bass;
+	/* Half-scale history offsets the factor of two in the sum/difference. */
+	out[0] = (s32)((mid + side) >> XA_HRTF_SHIFT) + bass;
+	out[1] = (s32)((mid - side) >> XA_HRTF_SHIFT) + bass;
 }
 
 /* A common gain preserves the stereo image. Only overload reduces gain and it recovers
@@ -99,11 +114,15 @@ static void pack_packet(u8 *dst, const s32 pcm[][2], u32 *previous_gain)
 }
 
 bool xa_audio_mix_packet(struct xa_audio_mix *mix, const struct xa_pcm_frame *frames,
-			 u8 *stereo, u8 *binaural, enum xa_audio_mode mode)
+			 u8 *stereo, u8 *binaural, enum xa_audio_mode mode,
+			 const struct xa_spatial_budget *budget)
 {
 	bool surround = has_surround(mix, frames);
-	bool wanted = binaural && (mode == XA_AUDIO_BINAURAL || (mode == XA_AUDIO_AUTO && surround));
+	bool wanted = binaural && !mix->spatial_limited &&
+		      (mode == XA_AUDIO_BINAURAL || (mode == XA_AUDIO_AUTO && surround));
 	bool render = binaural && (wanted || mix->blend);
+	u32 fallback_at = XA_AUDIO_PKT_FRAMES, fallback_frames = 0;
+	s32 fallback_from[2] = { 0, 0 };
 
 	if (!binaural)
 		mix->blend = 0;
@@ -116,10 +135,31 @@ bool xa_audio_mix_packet(struct xa_audio_mix *mix, const struct xa_pcm_frame *fr
 
 		mix->stereo[i][0] = in[XA_PCM_L] + ((in[XA_PCM_C] + in[XA_PCM_LS]) * 181 >> 8) + bass;
 		mix->stereo[i][1] = in[XA_PCM_R] + ((in[XA_PCM_C] + in[XA_PCM_RS]) * 181 >> 8) + bass;
-		mix->history[cursor] = *history = frames[i];
+		for (unsigned channel = 0; channel < XA_PCM_CHANNELS; channel++)
+			history->channel[channel] = in[channel] / 2;
+		mix->history[cursor] = *history;
 		mix->cursor = (cursor + 1u) % XA_HRTF_TAPS;
 		if (!render)
 			continue;
+		if (budget && (wanted || mix->blend) && fallback_at == XA_AUDIO_PKT_FRAMES &&
+		    i % SPATIAL_CHECK_FRAMES == 0 && budget->expired(budget->context)) {
+			unsigned prior = (i + XA_AUDIO_PKT_FRAMES - 1u) % XA_AUDIO_PKT_FRAMES;
+			const s32 *last = mix->blend ? mix->binaural[prior] : mix->stereo[prior];
+
+			fallback_from[0] = last[0];
+			fallback_from[1] = last[1];
+			fallback_at = i;
+			fallback_frames = MIN(XA_AUDIO_SPLICE_FRAMES, XA_AUDIO_PKT_FRAMES - i);
+			mix->spatial_limited = true;
+			mix->blend = 0;
+		}
+		if (i >= fallback_at) {
+			u32 old = fallback_frames - MIN(i + 1u - fallback_at, fallback_frames);
+			for (unsigned ear = 0; ear < 2; ear++)
+				mix->binaural[i][ear] = mix->stereo[i][ear] +
+					(fallback_from[ear] - mix->stereo[i][ear]) * (s32)old / (s32)fallback_frames;
+			continue;
+		}
 		if (wanted && mix->blend < FULL_BLEND)
 			mix->blend++;
 		else if (!wanted && mix->blend)

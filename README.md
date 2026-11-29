@@ -17,7 +17,7 @@ The driver supports buttons, sticks, triggers, vibration, and the Guide button. 
 
 ## Installation
 
-1. Download or clone this repository and keep its folder structure. Use the current `xa.xex` from the [packaged build](dist/xadapter/audio-profiles/Apps/xadapter/xa.xex).
+1. Download or clone this repository and keep its folder structure. Use the current `xa.xex` from the [packaged build](dist/xadapter/audio-continuity/Apps/xadapter/xa.xex).
 2. On Windows, run [get-firmware.cmd](xadapter/get-firmware.cmd) from the `xadapter` folder. It downloads both firmware files from Microsoft, verifies their checksums, and saves them in `xadapter\Apps\xadapter`.
 3. Copy `xa.xex` into that same folder. Copy the generated `Apps` folder to the root of the USB drive so it contains these files.
 
@@ -58,6 +58,8 @@ The controller reports the sample rate and channel count it accepts. The driver'
 For a permanent choice, save `auto`, `stereo`, or `binaural` as the only line in `Apps/xadapter/audio-mode.txt` on the USB drive and restart the console. Save the file as plain ASCII or UTF-8 without a byte order mark.
 
 With XBDM enabled, run `python xadapter/xbox360/xa.py audio stereo` to change the profile until the next boot. Replace `stereo` with either of the other profile names as needed. `xa.py status` shows the requested and active profiles.
+
+If binaural rendering falls behind and could delay controller input, playback switches to stereo. Reconnect the headset or select an audio profile again to retry binaural playback.
 
 The new profiles passed local mixing and buffer tests. Listening tests on a physical console are still pending.
 

@@ -20,6 +20,8 @@
 #define RENDER_STRIDE 256u
 #define AUDIO_RING_FRAMES 8192u /* power of two, with spare capacity during stalls */
 #define AUDIO_ROUTE_RETRY_MS 1000u
+#define SPATIAL_MAX_ADVANCE (2u * RENDER_STRIDE)
+#define SPATIAL_MAX_ELAPSED_MS 20u
 
 struct render_mec_client {
 	u32 callback;
@@ -251,6 +253,24 @@ bool xa_audio_update(bool wanted)
 	return true;
 }
 
+struct spatial_window {
+	u32 captured;
+	u64 started_ms;
+};
+
+static bool spatial_budget_expired(void *context)
+{
+	const struct spatial_window *window = context;
+
+	return (g_write - window->captured) >= SPATIAL_MAX_ADVANCE ||
+	       xa_now_ms() - window->started_ms >= SPATIAL_MAX_ELAPSED_MS;
+}
+
+void xa_audio_retry_spatial(void)
+{
+	g_mix.spatial_limited = false;
+}
+
 bool xa_audio_next_packet(u8 *stereo, u8 *binaural, enum xa_audio_mode mode, bool *spatial)
 {
 	static struct xa_pcm_frame packet[XA_AUDIO_PKT_FRAMES];
@@ -265,18 +285,28 @@ bool xa_audio_next_packet(u8 *stereo, u8 *binaural, enum xa_audio_mode mode, boo
 		return false;
 	skip = xa_audio_skip_frames(pending);
 	g_trimmed_frames += skip;
-	r += skip;
 	BARRIER();
-	at = r & (AUDIO_RING_FRAMES - 1u);
+	at = (r + skip) & (AUDIO_RING_FRAMES - 1u);
 	first = MIN(frames, AUDIO_RING_FRAMES - at);
 	memcpy(packet, &g_ring[at], first * sizeof(*packet));
 	if (first < frames)
 		memcpy(packet + first, &g_ring[0], (frames - first) * sizeof(*packet));
+	if (skip) {
+		for (u32 i = 0; i < XA_AUDIO_SPLICE_FRAMES; i++) {
+			u32 before = (r + i) & (AUDIO_RING_FRAMES - 1u);
+
+			xa_audio_splice_frame(&packet[i], &g_ring[before], i);
+		}
+	}
 	BARRIER();
-	g_read = r + frames;
-	if (skip)
-		xa_audio_mix_reset(&g_mix);
-	*spatial = xa_audio_mix_packet(&g_mix, packet, stereo, binaural, mode);
+	g_read = r + skip + frames;
+	struct spatial_window window = { g_write, xa_now_ms() };
+	struct xa_spatial_budget budget = { spatial_budget_expired, &window };
+	bool already_limited = g_mix.spatial_limited;
+
+	*spatial = xa_audio_mix_packet(&g_mix, packet, stereo, binaural, mode, &budget);
+	if (!already_limited && g_mix.spatial_limited)
+		xa_log("audio: spatial rendering fell behind, using stereo\n");
 	return true;
 }
 
