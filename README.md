@@ -1,41 +1,70 @@
-# Control inalámbrico y audio en Xbox 360
+# Xbox Series X|S Controller Adapter for Xbox 360
 
-`xadapter/` contiene el controlador nativo para el Adaptador inalámbrico Xbox de Microsoft, con los cambios que capturan el audio del juego y lo envían a los audífonos conectados al mando. `wireless-input360/` contiene el plugin WirelessInput360 y el cliente ControllerTo360 para enviar los controles desde Windows por red.
+Use Xbox Series X|S wireless controllers on an Xbox 360 with the Microsoft Xbox Wireless Adapter for Windows. The adapter plugs directly into the console and presents up to four controllers as standard Xbox 360 gamepads.
 
-## Compilaciones
+The driver supports buttons, sticks, triggers, vibration, and the Guide button. It also handles controller reconnection after sleep and includes experimental stereo game audio for wired headsets connected to the controller.
 
-| Archivo en `dist/` | Uso |
+## Requirements
+
+| Item | What you need |
 | --- | --- |
-| `xadapter/recovery-diagnostics/Apps/xadapter/xa.xex` | Compilación actual con recuperación del adaptador, prioridad de control sobre audio y diagnósticos ampliados. |
-| `xadapter/reconnect-audio/Apps/xadapter/xa.xex` | Compilación anterior con reconexión, emparejamiento automático cuando el adaptador está libre y conexión en caliente de audífonos. |
-| `xadapter/fast/Apps/xadapter/xa.xex` | Compilación original de control inalámbrico que se cargaba desde la USB. Su código está en `usb-baseline`. |
-| `xadapter/audio/Apps/xadapter/xa.xex` | Primera compilación experimental con audio estéreo de 48 kHz. Se archivó desde `xa.audio-20261125.bak.xex`. |
-| `wireless-input360/baseline/WirelessInput360/WirelessInput360.xex` | Plugin de control por red conservado en la USB. Su código está en `usb-baseline`. |
-| `wireless-input360/guide-safe/WirelessInput360/WirelessInput360.GuideSafe.xex` | Variante del plugin de control por red con el ajuste del botón Guía. Su código está en `main`. |
+| Console | An Xbox 360 running kernel `2.0.17559.0` and configured to load XEX plugins at startup with DashLaunch or an equivalent loader. |
+| Controller | An Xbox Series X or Xbox Series S wireless controller. |
+| Wireless adapter | The Microsoft Xbox Wireless Adapter for Windows. Both the slim model (`045E:02FE`) and the original model (`045E:02E6`) are supported. |
+| Storage | A FAT32 USB drive for the plugin and adapter firmware. |
+| Setup computer | A PC with Windows 10 (version 1803 or later) or Windows 11 and internet access to download the firmware. |
+| Headset (optional) | A wired headset or headphones connected to the controller's 3.5 mm jack. |
 
-Las cuatro compilaciones históricas coinciden con los originales de la USB. Todas las huellas SHA-256 están en [dist/SHA256SUMS](dist/SHA256SUMS). La compilación actual pasó las pruebas de reconexión y detección de audífonos en el PC. Queda pendiente verificarla con el mando y los audífonos en la consola.
+## Installation
 
-## Reconexión y audífonos
+1. Download or clone this repository and keep its folder structure. Use the current `xa.xex` from the [packaged build](dist/xadapter/recovery-diagnostics/Apps/xadapter/xa.xex).
+2. On Windows, run [get-firmware.cmd](xadapter/get-firmware.cmd) from the `xadapter` folder. It downloads both firmware files from Microsoft, verifies their checksums, and saves them in `xadapter\Apps\xadapter`.
+3. Copy `xa.xex` into that same folder. Copy the generated `Apps` folder to the root of the USB drive so it contains these files.
 
-- Si el mando se apaga, el controlador libera su sesión al recibir el aviso de apagado o después de 15 segundos sin tráfico. Un mando ya emparejado puede asociarse de nuevo al encenderse.
-- Al volver de la PC, pon el mando en modo de emparejamiento. Cuando el adaptador no tiene otros mandos conectados sigue anunciándose en su canal después de la ventana inicial. Con otro mando conectado, el botón del adaptador abre la ventana de emparejamiento.
-- El audio de los audífonos se activa al conectar el cable al mando y completar la negociación. Al desconectar el cable o apagar el mando, el plugin deja de capturar el audio de la consola.
+   ```text
+   Apps/
+     xadapter/
+       xa.xex
+       xone_dongle_02fe.bin
+       xone_dongle_02e6.bin
+   ```
 
-## Recuperación y diagnóstico
+4. Open the `launch.ini` used by the console. Under `[Plugins]`, put the following path in a free plugin slot. Use the slot number available in your setup and preserve the other plugin entries. If `xa.xex` already has an entry, keep that entry and back up the old file before replacing it.
 
-- Ante un fallo USB persistente, el plugin intenta volver a enumerar el adaptador. Espera a que terminen o se cancelen todas las transferencias antes de reiniciarlo. Si el sistema sigue reteniendo una transferencia, deja el adaptador en espera hasta que lo reconectes físicamente.
-- El control y el audio usan colas separadas. Se atienden primero los mensajes del mando y los paquetes de audio que llevan 32 ms en espera se descartan.
-- En PowerShell, define `$env:XBOX` con la dirección de la consola y ejecuta `python xadapter/xbox360/xa.py status` desde la raíz del proyecto. Muestra los audífonos detectados, el estado de la captura, la señal, los envíos USB, los descartes y el resultado de recuperación. `watch` muestra cambios de estado en directo. La compilación empaquetada incluye la dirección de diagnóstico y puede consultarse sin compilar en Windows.
+   ```ini
+   [Plugins]
+   plugin5 = Usb:\Apps\xadapter\xa.xex
+   ```
 
-## Compilar
+5. Connect the USB storage drive and the Microsoft wireless adapter to the Xbox 360. Start the console and wait for the wireless adapter ready notification.
+6. Press the pairing button on the wireless adapter. Hold the pairing button on the controller until its Xbox button flashes rapidly. Once the light stays on, check that the controller works on the dashboard.
 
-- **xadapter**. Ejecuta `OXC=/ruta/al/sysroot bash build.sh` desde `xadapter/xbox360`. Requiere OpenXeChain y `synthxex-patched`. El binario queda en `xadapter/xbox360/out/xa.xex`. [Guía de desarrollo](xadapter/docs/DEVELOPMENT.md)
-- **WirelessInput360**. Ejecuta `powershell -File wireless-input360/build-plugin.ps1 -XdkRoot 'C:\ruta\a\21256.3'`. El directorio debe contener `XDK` y los targets de MSBuild para Xbox 360. La compilación queda en `build/WirelessInput360/`.
-- **ControllerTo360**. Abre `wireless-input360/Windows/ControllerTo360.sln` en Visual Studio y compila `Release | x64`. Coloca `SDL3.dll` de `wireless-input360/Windows/lib/x64/` junto al ejecutable. [Instrucciones de WirelessInput360](wireless-input360/README.md)
+## Everyday Use
 
-El firmware del adaptador se obtiene desde Microsoft con `xadapter/get-firmware.ps1`. Para configurar WirelessInput360, usa [WirelessInput360.ini.example](wireless-input360/WirelessInput360.ini.example) y pon la dirección IPv4 del PC.
+- **Reconnect after sleep.** Turn the controller back on. It should reconnect to the adapter using its existing pairing.
+- **Switch back from a PC.** Put the controller in pairing mode. If the adapter is idle, it keeps listening for pairing requests. If another controller is connected, press the pairing button on the adapter to open a pairing window.
+- **Use a headset.** Plug it into the controller while the console is running. Game audio starts streaming after the driver negotiates the connection. Unplugging the headset releases the audio capture.
 
-## Origen
+The packaged build passed local tests for reconnection, audio routing, and simulated USB recovery. Headset playback and automatic recovery still need verification on a physical console.
 
-- WirelessInput360 deriva de [UncreativeXenon/WirelessInput360](https://github.com/UncreativeXenon/WirelessInput360) en `105f2b1` y conserva su [licencia MIT](wireless-input360/LICENSE).
-- xadapter deriva de [Jacckii/Xbox360-Series-Controllers-Native](https://github.com/Jacckii/Xbox360-Series-Controllers-Native) en `fe25bc8`. Se conservan su [licencia GPL](xadapter/LICENSE) y la [licencia de micro-ecc](xadapter/third_party/micro-ecc/LICENSE.txt). `usb-baseline` conserva los cambios de la compilación sin audio y `main` añade los cambios locales para audífonos.
+## Troubleshooting
+
+- **The adapter never becomes ready.** Check that `launch.ini` points to `xa.xex` and that the two firmware files are in the same folder. Confirm that you have one of the supported Microsoft adapters.
+- **The controller keeps flashing.** With the adapter ready, press its pairing button again and put the controller back into pairing mode.
+- **The adapter stops responding.** The plugin attempts USB recovery when possible. If it remains unavailable, reconnect the Microsoft wireless adapter and leave the USB storage drive connected.
+- **The headset has no audio.** Confirm that it is connected to the controller's 3.5 mm jack. If XBDM is already enabled on the console, use the status command below to check whether the plugin sees the headset, captures audio, and completes USB transfers.
+
+### Optional Diagnostics
+
+In PowerShell, run the following commands from the repository root. Replace `192.0.2.10` with your console's local IP address. Use `watch` in place of `status` to follow changes live.
+
+```powershell
+$env:XBOX = '192.0.2.10'
+python xadapter/xbox360/xa.py status
+```
+
+## Source and Credits
+
+- `xadapter/` contains the native adapter driver and headset support. The [development guide](xadapter/docs/DEVELOPMENT.md) covers building and testing it. The driver is based on [Jacckii's Xbox360-Series-Controllers-Native](https://github.com/Jacckii/Xbox360-Series-Controllers-Native) and uses the [GPL license](xadapter/LICENSE).
+- `wireless-input360/` contains a separate Windows-to-Xbox 360 input bridge. It is based on [UncreativeXenon's WirelessInput360](https://github.com/UncreativeXenon/WirelessInput360) and uses the [MIT license](wireless-input360/LICENSE).
+- `dist/` contains the current plugin and archived builds. The [SHA-256 manifest](dist/SHA256SUMS) covers the packaged files.
