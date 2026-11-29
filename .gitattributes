@@ -5,3 +5,4 @@
 *.exp binary
 *.sh text eol=lf
 dist/SHA256SUMS text eol=lf
+dist/**/status-address.txt text eol=lf
