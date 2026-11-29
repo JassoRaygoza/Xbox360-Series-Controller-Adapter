@@ -1,0 +1,6 @@
+* text=auto
+*.xex binary
+*.dll binary
+*.lib binary
+*.exp binary
+*.sh text eol=lf

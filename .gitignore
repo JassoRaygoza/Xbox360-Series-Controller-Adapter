@@ -1,0 +1,10 @@
+/build/
+__pycache__/
+*.pdb
+*.xdb
+*.obj
+*.user
+*.bin
+launch.ini
+port.txt
+WirelessInput360.ini
