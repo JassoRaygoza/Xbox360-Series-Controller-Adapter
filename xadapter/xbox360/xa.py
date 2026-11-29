@@ -11,8 +11,8 @@
                             release the adapter, load the new one and hand the adapter over:
                             a new build with no reboot and no replug
   xa.py aurora              go back to Aurora
-  xa.py watch [SECONDS]     follow the plugin's log and pad states
-  xa.py status              one status dump
+  xa.py watch [SECONDS]     follow the plugin's log, pad, headset and recovery states
+  xa.py status              show the adapter, headset, audio and USB queues
   xa.py reclaim             re-enumerate the adapter held by the xa_m3 probe, so xa gets it
   xa.py pair                turn pairing on
   xa.py unload              tear down and unload the plugin (then reload without a reboot)
@@ -36,7 +36,12 @@ OUT = os.path.join(HERE, "out")
 STATES = {1: "started", 2: "resolve failed", 3: "kernel code mismatch", 4: "waiting for the adapter",
           5: "adapter added", 6: "firmware upload", 7: "re-enumerating", 8: "radio init",
           9: "running", 10: "adapter removed", 11: "failed", 12: "firmware file missing",
-          13: "released to the next build"}
+          13: "released to the next build", 14: "recovering the adapter"}
+RECOVERY_REASONS = {0: "none", 1: "malformed wireless frames", 2: "USB input failed",
+                    3: "USB output failed or stalled", 4: "USB transfer timeout", 5: "requested reset"}
+STATUS_MAGIC = 0x58413336
+OFF_AUDIO, OFF_DIAGNOSTICS = 228, 264
+PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "recovery-diagnostics", "status-address.txt")
 OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
@@ -71,8 +76,14 @@ class Xbdm:
         st = self.f.readline().decode(errors="replace").strip()
         lines = []
         if st.startswith("202"):
-            while (l := self.f.readline().decode(errors="replace").strip()) != ".":
-                lines.append(l)
+            while True:
+                raw = self.f.readline()
+                if not raw:
+                    raise ConnectionError("XBDM closed a multiline response")
+                line = raw.decode(errors="replace").strip()
+                if line == ".":
+                    break
+                lines.append(line)
         return st, lines
 
     def mem(self, addr, n):
@@ -82,7 +93,7 @@ class Xbdm:
 
     def u32s(self, addr, n):
         b = self.mem(addr, 4 * n)
-        return b and struct.unpack(f">{n}I", b)
+        return struct.unpack(f">{n}I", b) if b is not None and len(b) == 4 * n else None
 
     def setu32(self, addr, value):
         return self.cmd(f"setmem addr=0x{addr:08x} data={value:08x}")[0]
@@ -161,9 +172,16 @@ def loaded_name():
     return name_file("loaded_name", built_name())
 
 
-def status_addr(name=None):
+def status_addr(name=None, *, read_only=False):
     # magic 0x58413336, big-endian in the image of the build that's loaded
-    return pe_va(os.path.join(OUT, (name or loaded_name()) + ".exe"), b"XA36")
+    image = os.path.join(OUT, (name or loaded_name()) + ".exe")
+    if read_only and name is None and not os.path.isfile(image):
+        try:
+            with open(PACKAGED_STATUS, encoding="ascii") as address:
+                return int(address.read().strip(), 16)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"No local PE or packaged status address for {image}") from exc
+    return pe_va(image, b"XA36")
 
 
 def wait_for(what, secs, pred):
@@ -220,19 +238,50 @@ def reload():
 
 def read_status(x, addr):
     w = x.u32s(addr, 20)
-    if not w or w[0] != 0x58413336:
+    if not w or w[0] != STATUS_MAGIC:
         return None
     pads = []
     raw = x.mem(addr + 80, 28 * 4)
+    if raw is None or len(raw) != 28 * 4:
+        return None
     for i in range(4):
         conn, wcid, packets, buttons, guide, _, lt, rt, lx, ly, rx, ry = struct.unpack_from(
             ">IIIHBBHHhhhh", raw, 28 * i)
         pads.append(dict(conn=conn, wcid=wcid, packets=packets, buttons=buttons, guide=guide,
                          lt=lt, rt=rt, lx=lx, ly=ly, rx=rx, ry=ry))
-    s32 = lambda v: v - (1 << 32) if v & 0x80000000 else v
-    return dict(state=w[2], node=w[3], adds=w[4], removes=w[5], matches=w[6], err=s32(w[7]),
-                fw=w[8], rx_cmd=w[9], rx_wlan=w[10], rx_err=w[11], log=w[12],
-                open=[f"{v:08x}" for v in w[13:17]], heartbeat=w[19], pads=pads)
+    status = dict(state=w[2], node=w[3], adds=w[4], removes=w[5], matches=w[6], err=signed(w[7]),
+                  fw=w[8], rx_cmd=w[9], rx_wlan=w[10], rx_err=w[11], log=w[12],
+                  open=[f"{v:08x}" for v in w[13:17]], heartbeat=w[19], pads=pads, version=w[1])
+    if w[1] >= 2:
+        audio = x.u32s(addr + OFF_AUDIO, 8)
+        extra = x.u32s(addr + OFF_DIAGNOSTICS, 11)
+        if audio and extra:
+            status.update(zip(("registered", "streaming", "callbacks", "audio_queued", "pcm_dropped",
+                               "peak_q15", "signal_callbacks", "capture_nonzero_returns"), audio))
+            status.update(zip(("headsets", "headsets_ready", "control_pending", "audio_pending",
+                               "control_rejected", "audio_dropped", "out_errors", "audio_completed",
+                               "recovery_attempts", "recovery_reason", "recovery_result"), extra))
+            status["recovery_result"] = signed(status["recovery_result"])
+    return status
+
+
+def signed(value):
+    return value - (1 << 32) if value & 0x80000000 else value
+
+
+def health_lines(status):
+    if "headsets" not in status:
+        return []
+    route = "on" if status["streaming"] else "off"
+    capture = "registered" if status["registered"] else "unregistered"
+    result = status["recovery_result"]
+    if not status["recovery_reason"]:
+        recovery = "none"
+    else:
+        recovery = "waiting for adapter" if result == 0 else "running again" if result == 1 else f"failed ({result})"
+    cause = RECOVERY_REASONS.get(status["recovery_reason"], "unknown")
+    return [f"headsets {status['headsets']} detected, {status['headsets_ready']} ready; capture {capture}; stream {route}",
+            f"recovery {recovery}, reason {cause}, attempts {status['recovery_attempts']}"]
 
 
 def pad_line(i, p):
@@ -246,6 +295,15 @@ def print_status(s):
           f"removes {s['removes']}, match calls {s['matches']}, last error {s['err']}, "
           f"firmware {s['fw']} B, rx cmd/wlan/err {s['rx_cmd']}/{s['rx_wlan']}/{s['rx_err']}, "
           f"open {s['open']}, heartbeat {s['heartbeat']}")
+    for line in health_lines(s):
+        print(line)
+    if "headsets" in s:
+        print(f"capture callbacks {s['callbacks']}, with signal {s['signal_callbacks']}, "
+              f"peak {s['peak_q15']}/32767, nonzero capture returns {s['capture_nonzero_returns']}")
+        print(f"audio packets queued {s['audio_queued']}, USB completed {s['audio_completed']}, "
+              f"USB queue dropped {s['audio_dropped']}, PCM frames dropped {s['pcm_dropped']}")
+        print(f"USB output pending control/audio {s['control_pending']}/{s['audio_pending']}, "
+              f"control queue rejected {s['control_rejected']}, transfer errors {s['out_errors']}")
     for i, p in enumerate(s["pads"]):
         if p["conn"]:
             print(pad_line(i, p))
@@ -334,9 +392,9 @@ def main():
     elif step == "led":
         print(Xbdm().setu32(status_addr() + 200, 0 if int(sys.argv[2]) else 1))
     elif step in ("watch", "status"):
-        addr = status_addr()
+        addr = status_addr(read_only=True)
         secs = float(sys.argv[2]) if len(sys.argv) > 2 else (0 if step == "status" else 120)
-        since, last_pads, until = 0, None, time.time() + secs
+        since, last_pads, last_health, until = 0, None, None, time.time() + secs
         while True:
             try:
                 x = Xbdm()
@@ -350,9 +408,14 @@ def main():
                     pads = [pad_line(i, p) for i, p in enumerate(s["pads"]) if p["conn"]]
                     if step == "status":
                         print_status(s)
-                    elif pads != last_pads:
-                        print("\n".join(pads) or "(no pads)", flush=True)
-                        last_pads = pads
+                    else:
+                        health = health_lines(s)
+                        if health and health != last_health:
+                            print("\n".join(health), flush=True)
+                        last_health = health
+                        if pads != last_pads:
+                            print("\n".join(pads) or "(no pads)", flush=True)
+                            last_pads = pads
             except OSError as e:
                 print(f"xbdm: {e}", flush=True)
             if time.time() >= until:
@@ -362,4 +425,5 @@ def main():
         raise SystemExit(__doc__)
 
 
-main()
+if __name__ == "__main__":
+    main()

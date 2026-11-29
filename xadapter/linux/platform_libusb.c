@@ -32,9 +32,10 @@ int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
 						 index, data, len, XA_USB_TIMEOUT_MS));
 }
 
-int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len)
+int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len, bool audio)
 {
 	int done = 0;
+	(void)audio;
 	int ret = libusb_bulk_transfer(usb->handle, ep, (unsigned char *)data, len, &done,
 				       XA_USB_TIMEOUT_MS);
 

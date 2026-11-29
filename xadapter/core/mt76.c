@@ -245,14 +245,24 @@ void xa_mt_prep_command(struct xa_msg *msg, u32 cmd)
 			  FIELD_PREP(MT_MCU_MSG_CMD_TYPE, cmd));
 }
 
-int xa_mt_send_command(struct xa_mt *mt, struct xa_msg *msg, u32 cmd)
+static int send_command(struct xa_mt *mt, struct xa_msg *msg, u32 cmd, bool audio)
 {
 	int err;
 
 	xa_mt_prep_command(msg, cmd);
-	err = xa_usb_bulk_out(mt->usb, XA_MT_EP_OUT, msg->data, msg->len);
+	err = xa_usb_bulk_out(mt->usb, XA_MT_EP_OUT, msg->data, msg->len, audio);
 	xa_msg_free(msg);
 	return err;
+}
+
+int xa_mt_send_command(struct xa_mt *mt, struct xa_msg *msg, u32 cmd)
+{
+	return send_command(mt, msg, cmd, false);
+}
+
+int xa_mt_send_audio(struct xa_mt *mt, struct xa_msg *msg)
+{
+	return send_command(mt, msg, 0, true);
 }
 
 static int send_wlan(struct xa_mt *mt, struct xa_msg *msg)
@@ -269,7 +279,7 @@ static int send_wlan(struct xa_mt *mt, struct xa_msg *msg)
 			  FIELD_PREP(MT_TXD_INFO_QSEL, MT_QSEL_EDCA) |
 			  MT_TXD_INFO_WIV | MT_TXD_INFO_80211);
 
-	err = xa_usb_bulk_out(mt->usb, XA_MT_EP_OUT, msg->data, msg->len);
+	err = xa_usb_bulk_out(mt->usb, XA_MT_EP_OUT, msg->data, msg->len, false);
 	xa_msg_free(msg);
 	return err;
 }

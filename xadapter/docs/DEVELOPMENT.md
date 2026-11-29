@@ -52,8 +52,8 @@ address with `XBOX=host[:port]`. Run it next to `out/`.
 | `xa.py upload [FIRMWARE]` | Copy the plugin, the loader and the firmware to `Usb0:\Apps\xadapter` |
 | `xa.py boot on` / `off` | Add or remove the plugin as a `launch.ini` boot plugin (the old file is backed up first) |
 | `xa.py load` | Start the development loader, which loads the plugin and launches Aurora |
-| `xa.py status` | Driver state, log and controller states, once |
-| `xa.py watch [SECONDS]` | Follow the log and controller states |
+| `xa.py status` | Driver, controller, headset, audio queue and recovery status, once |
+| `xa.py watch [SECONDS]` | Follow the log and changes to controllers, headsets and recovery |
 | `xa.py pair` | Open the pairing window |
 | `xa.py unload` | Tear the driver down (hooks, endpoints, class driver) |
 | `xa.py reload` | Experimental: build the next slot and hand the adapter over to it without a reboot |

@@ -17,8 +17,8 @@ struct xa_usb;
 int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
 		u16 index, void *data, u16 len);
 
-/* bulk OUT, waits for completion; returns 0 or a negative error */
-int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len);
+/* Bulk OUT: returns 0 on submission or completion, or a negative error. */
+int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len, bool audio);
 
 /* cryptographically secure random bytes; returns 0 or a negative error */
 int xa_random(void *buf, int len);

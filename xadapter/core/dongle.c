@@ -98,6 +98,7 @@ static void pairing_scan(struct xa_dongle *dongle, u64 now)
 }
 
 static int remove_client(struct xa_dongle *dongle, u8 wcid);
+static bool forget_client(struct xa_dongle *dongle, u8 wcid);
 
 void xa_dongle_poll(struct xa_dongle *dongle)
 {
@@ -109,11 +110,11 @@ void xa_dongle_poll(struct xa_dongle *dongle)
 		bool corrupt = total >= 50 && dongle->rx_bad * 2 > total;
 
 		if (corrupt != dongle->rx_corrupt)
-			xa_log(corrupt ? "dongle: received data is corrupt (%u of %u frames), the "
-					 "adapter needs a power cycle\n" :
+			xa_log(corrupt ? "dongle: received data is corrupt (%u of %u frames)\n" :
 					 "dongle: received data looks sane again (%u of %u bad)\n",
 			       dongle->rx_bad, total);
 		dongle->rx_corrupt = corrupt;
+		dongle->rx_corrupt_windows = corrupt ? MIN(dongle->rx_corrupt_windows + 1, 2) : 0;
 		dongle->rx_good = dongle->rx_bad = 0;
 		dongle->next_rx_check = now + 2000;
 	}
@@ -132,14 +133,19 @@ void xa_dongle_poll(struct xa_dongle *dongle)
 	update_pairing_beacon(dongle, now);
 }
 
-void xa_dongle_stop(struct xa_dongle *dongle)
+void xa_dongle_stop(struct xa_dongle *dongle, bool radio_available)
 {
-	for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++)
-		if (dongle->clients[i])
+	for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
+		if (radio_available)
 			remove_client(dongle, i + 1);
+		else
+			forget_client(dongle, i + 1);
+	}
 	dongle->pairing = false;
-	set_led(dongle, XA_MT_LED_OFF);
-	xa_mt_stop_radio(&dongle->mt);
+	if (radio_available) {
+		set_led(dongle, XA_MT_LED_OFF);
+		xa_mt_stop_radio(&dongle->mt);
+	}
 }
 
 int xa_dongle_start(struct xa_dongle *dongle)
@@ -223,13 +229,12 @@ static int add_client(struct xa_dongle *dongle, const u8 *addr)
 	return 0;
 }
 
-static int remove_client(struct xa_dongle *dongle, u8 wcid)
+static bool forget_client(struct xa_dongle *dongle, u8 wcid)
 {
 	struct xa_client *client;
-	int err;
 
 	if (!wcid || wcid > XA_DONGLE_MAX_CLIENTS || !dongle->clients[wcid - 1])
-		return 0;
+		return false;
 
 	client = dongle->clients[wcid - 1];
 	xa_log("dongle: client %d gone\n", wcid);
@@ -237,9 +242,18 @@ static int remove_client(struct xa_dongle *dongle, u8 wcid)
 		dongle->ops->client_removed(client);
 	dongle->clients[wcid - 1] = NULL;
 	free(client);
+	dongle->client_count--;
+	return true;
+}
 
+static int remove_client(struct xa_dongle *dongle, u8 wcid)
+{
+	int err;
+
+	if (!forget_client(dongle, wcid))
+		return 0;
 	err = xa_mt_remove_client(&dongle->mt, wcid);
-	if (--dongle->client_count == 0 && !dongle->pairing)
+	if (!dongle->client_count && !dongle->pairing)
 		set_led(dongle, XA_MT_LED_OFF);
 	return err;
 }
@@ -326,7 +340,8 @@ int xa_dongle_send(struct xa_client *client, const u8 *data, int len,
 	p[2] = queue;
 	p[3] = client->wcid - 1;
 
-	err = xa_mt_send_command(&dongle->mt, msg, 0);
+	err = queue == XA_DONGLE_QUEUE_AUDIO ? xa_mt_send_audio(&dongle->mt, msg)
+					    : xa_mt_send_command(&dongle->mt, msg, 0);
 	return err;
 }
 

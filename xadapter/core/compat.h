@@ -39,6 +39,7 @@ typedef uint32_t __le32;
 /* errors (negative, Linux values so logs read the same) */
 #define XA_EIO 5
 #define XA_ENOMEM 12
+#define XA_EBUSY 16
 #define XA_EINVAL 22
 #define XA_ENOSPC 28
 #define XA_ENODEV 19

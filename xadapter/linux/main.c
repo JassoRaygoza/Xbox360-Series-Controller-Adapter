@@ -104,7 +104,7 @@ static int open_adapter(int wait_ms)
 		xa_sleep_ms(200);
 	} while (xa_now_ms() < until);
 
-	xa_log("usb: adapter %04x:%04x not found\n", VID, PID);
+	xa_log("usb: no supported adapter from vendor %04x found\n", VID);
 	return -XA_ENODEV;
 }
 
@@ -306,7 +306,7 @@ int main(int argc, char **argv)
 	}
 
 	xa_log("stopping\n");
-	xa_dongle_stop(&dongle);
+	xa_dongle_stop(&dongle, true);
 	close_adapter();
 	libusb_exit(NULL);
 	return 0;

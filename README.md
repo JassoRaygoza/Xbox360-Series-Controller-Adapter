@@ -6,7 +6,8 @@
 
 | Archivo en `dist/` | Uso |
 | --- | --- |
-| `xadapter/reconnect-audio/Apps/xadapter/xa.xex` | Compilación actual con reconexión, emparejamiento automático cuando el adaptador está libre y conexión en caliente de audífonos. |
+| `xadapter/recovery-diagnostics/Apps/xadapter/xa.xex` | Compilación actual con recuperación del adaptador, prioridad de control sobre audio y diagnósticos ampliados. |
+| `xadapter/reconnect-audio/Apps/xadapter/xa.xex` | Compilación anterior con reconexión, emparejamiento automático cuando el adaptador está libre y conexión en caliente de audífonos. |
 | `xadapter/fast/Apps/xadapter/xa.xex` | Compilación original de control inalámbrico que se cargaba desde la USB. Su código está en `usb-baseline`. |
 | `xadapter/audio/Apps/xadapter/xa.xex` | Primera compilación experimental con audio estéreo de 48 kHz. Se archivó desde `xa.audio-20261125.bak.xex`. |
 | `wireless-input360/baseline/WirelessInput360/WirelessInput360.xex` | Plugin de control por red conservado en la USB. Su código está en `usb-baseline`. |
@@ -19,6 +20,12 @@ Las cuatro compilaciones históricas coinciden con los originales de la USB. Tod
 - Si el mando se apaga, el controlador libera su sesión al recibir el aviso de apagado o después de 15 segundos sin tráfico. Un mando ya emparejado puede asociarse de nuevo al encenderse.
 - Al volver de la PC, pon el mando en modo de emparejamiento. Cuando el adaptador no tiene otros mandos conectados sigue anunciándose en su canal después de la ventana inicial. Con otro mando conectado, el botón del adaptador abre la ventana de emparejamiento.
 - El audio de los audífonos se activa al conectar el cable al mando y completar la negociación. Al desconectar el cable o apagar el mando, el plugin deja de capturar el audio de la consola.
+
+## Recuperación y diagnóstico
+
+- Ante un fallo USB persistente, el plugin intenta volver a enumerar el adaptador. Espera a que terminen o se cancelen todas las transferencias antes de reiniciarlo. Si el sistema sigue reteniendo una transferencia, deja el adaptador en espera hasta que lo reconectes físicamente.
+- El control y el audio usan colas separadas. Se atienden primero los mensajes del mando y los paquetes de audio que llevan 32 ms en espera se descartan.
+- En PowerShell, define `$env:XBOX` con la dirección de la consola y ejecuta `python xadapter/xbox360/xa.py status` desde la raíz del proyecto. Muestra los audífonos detectados, el estado de la captura, la señal, los envíos USB, los descartes y el resultado de recuperación. `watch` muestra cambios de estado en directo. La compilación empaquetada incluye la dirección de diagnóstico y puede consultarse sin compilar en Windows.
 
 ## Compilar
 

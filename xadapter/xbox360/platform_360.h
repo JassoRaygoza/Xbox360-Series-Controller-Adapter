@@ -29,6 +29,8 @@ struct xa_usb {
 	void *volatile node;  /* the adapter's device node, 0 = none */
 	volatile int gone;    /* set when the kernel removes the device */
 	volatile int broken;  /* a transfer timed out: its block may still be queued */
+	volatile bool paused; /* stop submission and IN requeues during recovery */
+	volatile u32 epoch;   /* changes each time Usbd adds the device */
 
 	struct xa_xfer ctrl;      /* default endpoint */
 	struct xa_xfer bulk_out;  /* XA_MT_EP_OUT */
@@ -45,19 +47,19 @@ void XaCallDpc(struct kdpc360 *dpc, void *context, void *arg1, void *arg2);
 /* sets up the call queue's DPC; needs ke_dpc and usbd filled in */
 void xa_usbd_calls_init(void);
 
-/* queue a transfer whose block is filled in; 0 or a negative error. Completion (or a
- * failure to queue) is reported through x->done and x->status. */
-int xa_usb_queue(struct xa_usb *usb, struct xa_xfer *x, void *buffer, u32 length);
-
 /* run fn(arg) on Usbd's DPC, serialised with Usbd and the class-driver callbacks */
 void xa_usbd_run(void (*fn)(void *), void *arg);
 
-/* steady-state OUT mode: on = xa_usb_bulk_out submits without blocking the driver thread
- * (fire-and-forget). Off during firmware/radio bring-up, where OUT is synchronous. */
-void xa_usb_out_async(int on);
+/* Enable after bring-up. Disabling stops new submissions without recycling an in-flight buffer. */
+void xa_usb_out_async(struct xa_usb *usb, bool enable);
+bool xa_usb_out_failed(void);
 
-/* queued entries currently waiting on the steady-state OUT FIFO */
-u32 xa_usb_out_used(void);
+struct xa_usb_out_stats {
+	u32 control_pending, audio_pending, control_rejected, audio_dropped;
+	u32 errors, audio_completed;
+};
+
+void xa_usb_out_stats(struct xa_usb_out_stats *out);
 
 /*
  * Bulk IN, kept flowing as xone's URBs are: each completion (on Usbd's DPC) copies the
@@ -75,9 +77,15 @@ int xa_usb_start_in(struct xa_usb *usb, struct xa_xfer *x, u8 ep, u8 *buf, u32 s
 /* the next received frame: its length (0 = none), data and endpoint. The data stays
  * valid until the next call. */
 int xa_usb_rx_next(const u8 **data, u8 *ep);
+void xa_usb_rx_clear(void);
+
+/* Stop traffic and cancel outstanding transfers for this device incarnation. */
+int xa_usb_quiesce(struct xa_usb *usb, void *node, u32 epoch);
+int xa_usb_recover(struct xa_usb *usb, void *node, u32 epoch);
 
 /* frames dropped because the ring was full; IN completions with an error status */
 extern volatile u32 xa_rx_dropped, xa_rx_errors;
+extern volatile u32 xa_rx_error_streak;
 
 /* re-enumerate a device: the adapter (usb, or NULL for any other node). Only safe
  * with none of its transfers outstanding. 0 or a negative error */

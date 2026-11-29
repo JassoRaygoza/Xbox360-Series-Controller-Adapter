@@ -95,6 +95,7 @@ void xa_mt_poke(struct xa_mt *mt, u32 addr, u32 val);
 int xa_mt_switch_channel(struct xa_mt *mt, struct xa_mt_channel *chan);
 int xa_mt_set_pairing(struct xa_mt *mt, bool enable);
 int xa_mt_send_command(struct xa_mt *mt, struct xa_msg *msg, u32 cmd);
+int xa_mt_send_audio(struct xa_mt *mt, struct xa_msg *msg);
 
 int xa_mt_pair_client(struct xa_mt *mt, const u8 *addr);
 int xa_mt_associate_client(struct xa_mt *mt, u8 wcid, const u8 *addr);

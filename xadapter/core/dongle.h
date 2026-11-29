@@ -64,6 +64,7 @@ struct xa_dongle {
 	u32 rx_good, rx_bad;
 	u64 next_rx_check;
 	bool rx_corrupt;
+	u8 rx_corrupt_windows;
 };
 
 /* longest valid 802.11 MPDU (2304 body + headers), with margin */
@@ -73,7 +74,7 @@ struct xa_dongle {
 int xa_dongle_start(struct xa_dongle *dongle);
 
 /* before letting go of the adapter: clients removed, pairing off, radio stopped */
-void xa_dongle_stop(struct xa_dongle *dongle);
+void xa_dongle_stop(struct xa_dongle *dongle, bool radio_available);
 
 /* one received USB buffer, from either IN endpoint */
 void xa_dongle_rx(struct xa_dongle *dongle, const u8 *data, int len);

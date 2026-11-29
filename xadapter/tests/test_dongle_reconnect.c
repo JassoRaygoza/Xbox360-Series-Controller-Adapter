@@ -169,7 +169,24 @@ int main(void)
 	wlan(&dongle, XA_MT_WLAN_RESERVED, controller, 0);
 	assert(pair_requests == 2 && !dongle.pairing && advertising && switches == 1);
 	assert(dongle.home_channel == dongle.mt.channel);
-	xa_dongle_stop(&dongle);
+
+	/* Recovery requires two consecutive windows with sustained receive corruption. */
+	for (int i = 1; i <= 2; i++) {
+		dongle.rx_bad = 45;
+		dongle.rx_good = 15;
+		now = dongle.next_rx_check;
+		xa_dongle_poll(&dongle);
+		assert(dongle.rx_corrupt_windows == i);
+	}
+	dongle.rx_good = 60;
+	now = dongle.next_rx_check;
+	xa_dongle_poll(&dongle);
+	assert(!dongle.rx_corrupt_windows);
+	wlan(&dongle, IEEE80211_STYPE_ASSOC_REQ, controller, 0);
+	dongle.rx_good = 60;
+	xa_dongle_stop(&dongle, false);
+	assert(dongle.client_count == 0 && removals == 3);
+	xa_dongle_stop(&dongle, true);
 	puts("Controller reconnect and pairing tests passed");
 	return 0;
 }

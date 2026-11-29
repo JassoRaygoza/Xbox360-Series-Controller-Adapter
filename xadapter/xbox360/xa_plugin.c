@@ -110,6 +110,8 @@ struct ldr_entry {
 
 /* after the firmware starts, how long the 360 gets to notice the chip re-enumerating */
 #define REENUMERATE_WAIT_MS 1000
+#define RECOVERY_COOLDOWN_MS 30000
+#define RECOVERY_REENUMERATE_MS 5000
 
 /* thunks (thunks.s) */
 void XaLinkDpc(struct kdpc360 *dpc, void *context, void *arg1, void *arg2);
@@ -137,7 +139,12 @@ static HANDLE g_self;                            /* our own module handle */
 enum xa_state {
 	XA_STARTED = 1, XA_RESOLVE_FAILED, XA_CODE_MISMATCH, XA_WAITING, XA_ADDED,
 	XA_FIRMWARE, XA_REENUMERATING, XA_RADIO, XA_RUNNING, XA_REMOVED, XA_FAILED,
-	XA_NO_FIRMWARE, XA_RELEASED,
+	XA_NO_FIRMWARE, XA_RELEASED, XA_RECOVERING,
+};
+
+enum xa_recovery_reason {
+	XA_RECOVERY_NONE, XA_RECOVERY_MALFORMED_RX, XA_RECOVERY_USB_IN,
+	XA_RECOVERY_USB_OUT, XA_RECOVERY_USB_TIMEOUT, XA_RECOVERY_MANUAL,
 };
 
 /* this build's module name (build.sh XA_SLOT: each build loads under its own name and
@@ -199,11 +206,18 @@ struct xa_status {
 	volatile u32 audio_nonzero_cbs;
 	volatile u32 audio_cap_other_ret;
 	volatile u32 cmd_audio_test_ms; /* xbdm writes >0: trigger soft 500 Hz test tone */
+	u32 headsets_present, headsets_ready;
+	struct xa_usb_out_stats out;
+	u32 recovery_attempts, recovery_reason;
+	s32 recovery_result; /* 0: waiting for Usbd, 1: running again, negative: failure */
 };
+
+_Static_assert(__builtin_offsetof(struct xa_status, audio_registered) == 228, "xa.py audio offset");
+_Static_assert(__builtin_offsetof(struct xa_status, headsets_present) == 264, "xa.py diagnostics offset");
 
 __attribute__((used)) struct xa_status g_xa = {
 	.magic = 0x58413336 /* XA36 */,
-	.version = 1,
+	.version = 2,
 	.hold = 0, /* xa.py hold 1 turns it on */
 	.no_led = 0,
 };
@@ -286,11 +300,16 @@ BODY void XaAddDeviceC(void *node)
 				       EP_IN_WLAN);
 	for (int i = 0; i < 4; i++)
 		g_xa.open_status[i] = u->open_status[i];
+	u->ctrl.done = u->bulk_out.done = 1;
+	for (int i = 0; i < XA_XFER_IN_COUNT; i++)
+		u->in_cmd[i].done = u->in_wlan[i].done = 1;
 	xa_log("usb: endpoints opened: %08x %08x %08x %08x\n", (u32)u->open_status[0],
 	       (u32)u->open_status[1], (u32)u->open_status[2], (u32)u->open_status[3]);
 
 	u->gone = 0;
 	u->broken = 0;
+	u->paused = false;
+	u->epoch++;
 	BARRIER();
 	u->node = node;
 	/* with no firmware at all the adapter stays unused: keep that the state xa.py shows */
@@ -651,7 +670,7 @@ static void do_unload(void)
 		xa_log("xa: keeping driver loaded while render capture is registered\n");
 		return;
 	}
-	xa_usb_out_async(0);
+	xa_usb_out_async(&g_usb, false);
 	g_usb.gone = 1; /* stop IN re-queue; in-flight transfers finish with done */
 	BARRIER();
 	xa_xinput_shutdown();        /* removes the kernel/XAM hooks after a quiesce */
@@ -672,6 +691,8 @@ static void do_unload(void)
 }
 
 static volatile int g_release; /* cmd_release seen: the main loop hands over */
+static bool g_reset_requested;
+static u64 g_next_recovery_ms;
 
 /* hand the adapter to the next build (cmd_release): see struct xa_status. Runs on the
  * driver thread at the top of its loop, after the radio is stopped; never returns. */
@@ -709,7 +730,7 @@ static void service_commands(void)
 		g_xa.cmd_reset_node = 0;
 		xa_log("xa: re-enumerating device %08x\n", node);
 		if ((void *)node == g_usb.node)
-			xa_usbd_reset(&g_usb, (void *)node);
+			g_reset_requested = true;
 		else
 			xa_usbd_reset(NULL, (void *)node);
 	}
@@ -779,9 +800,64 @@ static void drain_rx(void)
 	g_xa.rx_errors = xa_rx_errors + xa_rx_dropped;
 }
 
-static void run_adapter(const u8 *fw, u32 fw_len)
+static enum xa_recovery_reason recovery_reason(void)
+{
+	if (g_reset_requested)
+		return XA_RECOVERY_MANUAL;
+	if (g_usb.broken)
+		return XA_RECOVERY_USB_TIMEOUT;
+	if (xa_usb_out_failed())
+		return XA_RECOVERY_USB_OUT;
+	if (xa_rx_error_streak >= 8)
+		return XA_RECOVERY_USB_IN;
+	if (g_dongle.rx_corrupt_windows >= 2 && !g_dongle.client_count)
+		return XA_RECOVERY_MALFORMED_RX;
+	return XA_RECOVERY_NONE;
+}
+
+static void recover_adapter(void *node, u32 epoch, enum xa_recovery_reason reason)
+{
+	u64 now = xa_now_ms();
+	int status;
+
+	g_reset_requested = false;
+	if (g_usb.node != node || g_usb.epoch != epoch || g_usb.gone)
+		return;
+	g_xa.recovery_reason = reason;
+	if (reason != XA_RECOVERY_MANUAL && (g_xa.hold || now < g_next_recovery_ms)) {
+		g_usb.paused = true;
+		BARRIER();
+		g_xa.recovery_result = -XA_EBUSY;
+		g_xa.state = XA_FAILED;
+		xa_log("xa: recovery deferred; reconnect the USB adapter\n");
+		return;
+	}
+	g_next_recovery_ms = now + RECOVERY_COOLDOWN_MS;
+	g_xa.recovery_attempts++;
+	g_xa.recovery_result = 0;
+	g_xa.state = XA_RECOVERING;
+	xa_log("xa: recovering USB adapter (reason %u)\n", (u32)reason);
+	status = xa_usb_recover(&g_usb, node, epoch);
+	if (!status) {
+		u64 deadline = xa_now_ms() + RECOVERY_REENUMERATE_MS;
+
+		while (g_usb.epoch == epoch && xa_now_ms() < deadline && !g_release) {
+			xa_audio_update(false);
+			wait_ms(10);
+		}
+		if (g_usb.epoch != epoch || g_release)
+			return;
+		status = -XA_ETIMEDOUT;
+	}
+	g_xa.recovery_result = status;
+	g_xa.state = XA_FAILED;
+	xa_log("xa: USB recovery incomplete (%d); reconnect the USB adapter\n", status);
+}
+
+static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 {
 	int err;
+	enum xa_recovery_reason reason = XA_RECOVERY_NONE;
 
 	memset(&g_dongle, 0, sizeof(g_dongle));
 	g_dongle.ops = &dongle_ops;
@@ -794,34 +870,37 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 		if (g_usb.open_status[i] < 0) {
 			xa_log("xa: endpoint %d did not open: %08x\n", i, (u32)g_usb.open_status[i]);
 			g_xa.state = XA_FAILED;
-			return;
+			return XA_RECOVERY_NONE;
 		}
 	}
 
 	g_xa.state = XA_FIRMWARE;
 	err = xa_mt_load_firmware(&g_dongle.mt, fw, fw_len);
+	if (g_usb.epoch != epoch)
+		return XA_RECOVERY_NONE;
 	if (err == XA_MT_REENUMERATE) {
 		/* the chip drops off the bus and comes back as a new device; the 360 doesn't
 		 * always notice, and then Usbd keeps talking to the old address */
 		xa_log("xa: adapter re-enumerating after firmware upload\n");
 		g_xa.state = XA_REENUMERATING;
-		for (unsigned int ms = 0; ms < REENUMERATE_WAIT_MS && !g_usb.gone; ms += 10)
+		for (unsigned int ms = 0; ms < REENUMERATE_WAIT_MS && !g_usb.gone && g_usb.epoch == epoch; ms += 10)
 			wait_ms(10);
-		if (!g_usb.gone) {
+		if (!g_usb.gone && g_usb.epoch == epoch) {
 			xa_log("xa: no removal seen: asking Usbd to re-enumerate it\n");
 			if (xa_usbd_reset(&g_usb, g_usb.node))
 				xa_log("xa: cannot re-enumerate (a transfer is stuck): re-plug the adapter\n");
 		}
-		return;
+		return XA_RECOVERY_NONE;
 	}
 	if (err) {
 		xa_log("xa: firmware load failed: %d\n", err);
 		g_xa.last_error = err;
 		g_xa.state = XA_FAILED;
-		return;
+		return (err == -XA_ETIMEDOUT || g_usb.broken) ? XA_RECOVERY_USB_TIMEOUT : XA_RECOVERY_NONE;
 	}
 	xa_log("xa: firmware running\n");
 
+	xa_usb_rx_clear();
 	for (int i = 0; i < XA_XFER_IN_COUNT; i++) {
 		start_in(&g_usb.in_cmd[i], EP_IN_CMD, in_cmd_buf[i], sizeof(in_cmd_buf[i]));
 		start_in(&g_usb.in_wlan[i], EP_IN_WLAN, in_wlan_buf[i], sizeof(in_wlan_buf[i]));
@@ -829,20 +908,28 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 
 	g_xa.state = XA_RADIO;
 	err = xa_dongle_start(&g_dongle);
+	if (g_usb.gone || g_usb.epoch != epoch)
+		return XA_RECOVERY_NONE;
 	if (err) {
 		xa_log("xa: radio init failed: %d\n", err);
 		g_xa.last_error = err;
 		g_xa.state = XA_FAILED;
-		return;
+		return (err == -XA_ETIMEDOUT || g_usb.broken) ? XA_RECOVERY_USB_TIMEOUT : XA_RECOVERY_NONE;
 	}
 	g_xa.state = XA_RUNNING;
+	if (g_xa.recovery_attempts && !g_xa.recovery_result)
+		g_xa.recovery_result = 1;
 	xa_log("xa: radio up, waiting for controllers\n");
 	xa_xinput_notify(XA_NOTIFY_READY);
-	xa_usb_out_async(1); /* steady state: never block the loop on an OUT */
+	xa_usb_out_async(&g_usb, true);
 
-	while (!g_usb.gone && !g_usb.broken && !g_release) {
-		bool streaming = false;
+	while (!g_usb.gone && g_usb.epoch == epoch && !g_release) {
+		u32 present = 0, ready = 0;
+		bool streaming;
 
+		reason = recovery_reason();
+		if (reason)
+			break;
 		drain_rx();
 		xa_dongle_poll(&g_dongle);
 		for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
@@ -857,17 +944,19 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 			if (p && xa_xinput_take_rumble((int)(p - g_xa.pads), &left, &right))
 				gip_set_rumble(gc, left, right, left, right);
 			gip_poll(gc);
+			if (gc->hs.present)
+				present++;
 			if (gip_headset_streaming(gc))
-				streaming = true;
+				ready++;
 		}
-		streaming = xa_audio_update(streaming);
+		g_xa.headsets_present = present;
+		g_xa.headsets_ready = ready;
+		streaming = xa_audio_update(ready != 0);
 		if (streaming) {
 			static u8 audio_frame[XA_AUDIO_PKT_FRAMES * 4u];
 
-			xa_audio_trim(XA_AUDIO_PKT_FRAMES * 4u);
-			for (int n = 0; n < 3 && xa_audio_avail() >= XA_AUDIO_PKT_FRAMES &&
-					xa_usb_out_used() < 48u;
-			     n++) {
+			xa_audio_trim(XA_AUDIO_PKT_FRAMES * 3u);
+			for (int n = 0; n < 3 && xa_audio_avail() >= XA_AUDIO_PKT_FRAMES; n++) {
 				if (!xa_audio_pop_48k_stereo(audio_frame, XA_AUDIO_PKT_FRAMES))
 					break;
 				for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
@@ -888,6 +977,7 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 			xa_log("audio: test tone triggered (%u ms)\n", ms);
 		}
 		g_xa.audio_streaming = streaming ? 1u : 0u;
+		xa_usb_out_stats(&g_xa.out);
 		xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
 		xa_audio_diag(&g_xa.audio_peak_q15, &g_xa.audio_nonzero_cbs,
 			      &g_xa.audio_cap_other_ret);
@@ -898,9 +988,11 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 			xa_sleep_ms(2);
 	}
 	xa_audio_update(false);
-	xa_usb_out_async(0); /* back to synchronous for any teardown / next bring-up */
-	if (g_usb.broken)
-		xa_log("xa: a USB transfer timed out; waiting for the adapter to be re-plugged\n");
+	g_xa.headsets_present = g_xa.headsets_ready = g_xa.audio_streaming = 0;
+	xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
+	xa_usb_out_async(&g_usb, false);
+	xa_usb_out_stats(&g_xa.out);
+	return reason;
 }
 
 /* an adapter plugged in before we loaded was enumerated with no driver and parked in the
@@ -1037,6 +1129,8 @@ BODY u32 XaThreadC(void *context)
 
 	for (;;) {
 		void *node;
+		u32 epoch;
+		enum xa_recovery_reason reason = XA_RECOVERY_NONE;
 		int a;
 
 		while (!g_usb.node || g_usb.gone) {
@@ -1045,29 +1139,46 @@ BODY u32 XaThreadC(void *context)
 			xa_audio_update(false);
 			wait_ms(10);
 		}
+		epoch = g_usb.epoch;
 		node = g_usb.node;
 		a = g_adapter;
+		if (!node || g_usb.gone || g_usb.epoch != epoch)
+			continue;
 		xa_log("xa: adapter %08x (%04x)\n", (u32)node, adapters[a].pid);
 		if (!g_fw[a].data)
 			load_all_firmware(); /* it may have been copied since boot */
+		if (g_usb.gone || g_usb.epoch != epoch)
+			continue;
 		g_xa.firmware_size = g_fw[a].len;
 		if (g_fw[a].data) {
-			run_adapter(g_fw[a].data, g_fw[a].len);
+			reason = run_adapter(g_fw[a].data, g_fw[a].len, epoch);
 		} else {
 			xa_log("xa: no %s for this adapter\n", adapters[a].firmware);
 			g_xa.state = XA_NO_FIRMWARE;
 			xa_xinput_notify(adapters[a].no_firmware);
 		}
 
-		/* gone, or unusable until it is re-plugged: drop clients, wait for removal
-		 * (not after the firmware upload: the chip is resetting itself). Compare
-		 * nodes: after a re-enumeration the new device may already be added. */
-		if (g_xa.state != XA_REENUMERATING && g_xa.state != XA_NO_FIRMWARE)
-			xa_dongle_stop(&g_dongle);
-		if (g_release)
+		if (g_release) {
+			bool quiet = !xa_usb_quiesce(&g_usb, node, epoch);
+
+			/* Keep release's radio shutdown if the old USB session is safe to use. */
+			if (quiet)
+				g_usb.paused = false;
+			xa_dongle_stop(&g_dongle, quiet);
 			do_release();
-		while (g_usb.node == node && !g_usb.gone) {
+		}
+		if (g_fw[a].data)
+			xa_dongle_stop(&g_dongle, false);
+		if (reason)
+			recover_adapter(node, epoch, reason);
+		else if (g_xa.state == XA_FAILED && !g_usb.gone && g_usb.epoch == epoch)
+			xa_usb_quiesce(&g_usb, node, epoch);
+		while (g_usb.node == node && g_usb.epoch == epoch && !g_usb.gone) {
 			xa_audio_update(false);
+			if (g_release)
+				do_release();
+			if (g_reset_requested)
+				recover_adapter(node, epoch, XA_RECOVERY_MANUAL);
 			wait_ms(10);
 		}
 		if (g_xa.state != XA_REENUMERATING)

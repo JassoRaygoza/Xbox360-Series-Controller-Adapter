@@ -11,6 +11,7 @@
 #include "../core/mt76_defs.h"
 #include "../core/platform.h"
 #include "platform_360.h"
+#include "out_queue.h"
 
 #define XA_USB_TIMEOUT_MS 1000
 #define XA_CANCEL_TIMEOUT_MS 500
@@ -28,8 +29,9 @@ static u16 swap16(u16 v)
 }
 
 /* submit more queued transfers, chained off this completion (both run on Usbd's DPC) */
-static void drain_calls(void);
-static void out_fifo_on_complete(struct usbd_transfer *t);
+static void drain_calls(bool from_call_dpc);
+static void out_fifo_on_complete(struct usbd_transfer *t, long status);
+static void out_submit_tail(void);
 
 long XaTransferDoneC(struct usbd_transfer *t, long status)
 {
@@ -39,8 +41,8 @@ long XaTransferDoneC(struct usbd_transfer *t, long status)
 	x->length_after = t->length;
 	BARRIER();
 	x->done = 1;
-	out_fifo_on_complete(t); /* if this was the steady-state OUT, send the next queued one */
-	drain_calls();
+	out_fifo_on_complete(t, status);
+	drain_calls(false);
 	return 0;
 }
 
@@ -58,6 +60,7 @@ struct usbd_call {
 	void *node;         /* CALL_RUN: the argument */
 	struct xa_xfer *x;
 	void (*fn)(void *); /* CALL_RUN */
+	u32 epoch;
 };
 
 #define CALL_RING 32 /* a power of two */
@@ -81,7 +84,7 @@ static void fail_xfer(struct xa_xfer *x, long status)
  * completion calls from running the drain on top of itself. */
 static volatile u32 drain_busy;
 
-static void drain_calls(void)
+static void drain_calls(bool from_call_dpc)
 {
 	if (drain_busy)
 		return;
@@ -89,18 +92,24 @@ static void drain_calls(void)
 	BARRIER();
 	while (call_tail != call_head) {
 		struct usbd_call *c = &calls[call_tail % CALL_RING];
-		bool stale = c->usb && (c->usb->gone || c->usb->node != c->node);
-
 		BARRIER();
+		bool stale = c->usb && (c->usb->gone || c->usb->node != c->node ||
+					c->usb->epoch != c->epoch);
+
+		/* Re-enumeration must run after the last completion has returned to Usbd. */
+		if (c->op == CALL_RESET && !from_call_dpc)
+			break;
 		switch (c->op) {
 		case CALL_QUEUE:
-			if (stale)
+			if (c->usb->epoch != c->epoch)
+				break; /* AddDevice has already reinitialized this transfer block. */
+			if (stale || c->usb->paused || c->usb->broken)
 				fail_xfer(c->x, -XA_ENODEV);
 			else
 				usbd.queue_async_transfer(c->node, c->x);
 			break;
 		case CALL_CANCEL:
-			if (!stale)
+			if (!stale && !c->x->done)
 				usbd.cancel_async_transfer(c->x);
 			break;
 		case CALL_RESET:
@@ -121,7 +130,8 @@ static void drain_calls(void)
 void XaCallDpcC(struct kdpc360 *dpc, void *context, void *arg1, void *arg2)
 {
 	(void)dpc, (void)context, (void)arg1, (void)arg2;
-	drain_calls();
+	drain_calls(true);
+	out_submit_tail();
 }
 
 void xa_usbd_calls_init(void)
@@ -131,7 +141,7 @@ void xa_usbd_calls_init(void)
 }
 
 static void post_fn(u32 op, struct xa_usb *usb, void *node, struct xa_xfer *x,
-		    void (*fn)(void *))
+			    void (*fn)(void *), u32 epoch)
 {
 	struct usbd_call *c;
 
@@ -143,6 +153,7 @@ static void post_fn(u32 op, struct xa_usb *usb, void *node, struct xa_xfer *x,
 	c->node = node;
 	c->x = x;
 	c->fn = fn;
+	c->epoch = epoch;
 	BARRIER();
 	call_head++;
 	/* already queued is fine: that run drains this entry too */
@@ -151,19 +162,19 @@ static void post_fn(u32 op, struct xa_usb *usb, void *node, struct xa_xfer *x,
 
 static void post(u32 op, struct xa_usb *usb, void *node, struct xa_xfer *x)
 {
-	post_fn(op, usb, node, x, NULL);
+	post_fn(op, usb, node, x, NULL, usb ? usb->epoch : 0);
 }
 
 void xa_usbd_run(void (*fn)(void *), void *arg)
 {
-	post_fn(CALL_RUN, NULL, arg, NULL, fn);
+	post_fn(CALL_RUN, NULL, arg, NULL, fn, 0);
 }
 
-int xa_usb_queue(struct xa_usb *usb, struct xa_xfer *x, void *buffer, u32 length)
+static int usb_queue(struct xa_usb *usb, struct xa_xfer *x, void *buffer, u32 length, u32 epoch)
 {
 	void *node = usb->node;
 
-	if (!node || usb->gone || usb->broken)
+	if (!node || usb->epoch != epoch || usb->gone || usb->broken || usb->paused)
 		return -XA_ENODEV;
 	x->c.t.buffer = buffer;
 	x->c.t.length = length;
@@ -172,13 +183,13 @@ int xa_usb_queue(struct xa_usb *usb, struct xa_xfer *x, void *buffer, u32 length
 	x->c.t.saved_endpoint = x->c.t.endpoint;
 	x->done = 0;
 	BARRIER();
-	post(CALL_QUEUE, usb, node, x);
+	post_fn(CALL_QUEUE, usb, node, x, NULL, epoch);
 	return 0;
 }
 
 int xa_usbd_reset(struct xa_usb *usb, void *node)
 {
-	if (usb && (usb->gone || usb->broken))
+	if (usb && (usb->gone || usb->broken || usb->paused))
 		return -XA_ENODEV;
 	post(CALL_RESET, usb, node, NULL);
 	return 0;
@@ -199,6 +210,7 @@ struct rx_hdr {
 };
 
 volatile u32 xa_rx_dropped, xa_rx_errors;
+volatile u32 xa_rx_error_streak;
 static struct xa_usb *rx_usb;
 static u8 rx_ring[RX_RING_SIZE] __attribute__((aligned(128)));
 static volatile u32 rx_write, rx_read; /* write: the DPC's, read: the thread's */
@@ -245,9 +257,10 @@ long XaInDoneC(struct usbd_transfer *t, long status)
 
 	x->status = status;
 	x->length_after = t->length;
-	if (status >= 0) {
+	if (status >= 0 && usb && !usb->paused && !usb->gone) {
 		u32 len = frame_length(x), need = sizeof(struct rx_hdr) + ROUND_UP(len, 4);
 		struct rx_hdr h = { len, x->ep };
+		xa_rx_error_streak = 0;
 
 		if (RX_RING_SIZE - (rx_write - rx_read) < need) {
 			xa_rx_dropped++;
@@ -257,26 +270,31 @@ long XaInDoneC(struct usbd_transfer *t, long status)
 			BARRIER();
 			rx_write += need;
 		}
-	} else {
+	} else if (status < 0 && (u32)status != STATUS_CANCELLED && usb && !usb->paused && !usb->gone) {
 		xa_rx_errors++;
+		xa_rx_error_streak++;
 	}
 
 	/* straight back to Usbd, as xone resubmits its URBs; not after a cancel or once the
 	 * device is going away (Usbd completes everything with an error status then) */
-	if ((u32)status != STATUS_CANCELLED && usb && usb->node && !usb->gone && !usb->broken) {
+	if ((u32)status != STATUS_CANCELLED && usb && usb->node && !usb->gone && !usb->broken && !usb->paused) {
 		prep_in(x);
 		usbd.queue_async_transfer(usb->node, x);
 	} else {
 		BARRIER();
 		x->done = 1;
 	}
-	drain_calls(); /* keep our submits flowing even if the standalone call_dpc starves */
+	drain_calls(false);
+	out_submit_tail(); /* the standalone call DPC can be delayed while Aurora is busy */
 	return 0;
 }
 
 int xa_usb_start_in(struct xa_usb *usb, struct xa_xfer *x, u8 ep, u8 *buf, u32 size)
 {
-	if (!usb->node || usb->gone || usb->broken)
+	u32 epoch = usb->epoch;
+	void *node = usb->node;
+
+	if (!node || usb->epoch != epoch || usb->gone || usb->broken || usb->paused)
 		return -XA_ENODEV;
 	if (((u32)buf & 0xfff) + size > XA_USB_IN_MAX) {
 		xa_log("usb: IN buffer %08x+%#x spans two transfer descriptors\n", (u32)buf, size);
@@ -288,7 +306,7 @@ int xa_usb_start_in(struct xa_usb *usb, struct xa_xfer *x, u8 ep, u8 *buf, u32 s
 	x->ep = ep;
 	prep_in(x);
 	BARRIER();
-	post(CALL_QUEUE, usb, usb->node, x);
+	post_fn(CALL_QUEUE, usb, node, x, NULL, epoch);
 	return 0;
 }
 
@@ -308,17 +326,63 @@ int xa_usb_rx_next(const u8 **data, u8 *ep)
 	return (int)h.len;
 }
 
+void xa_usb_rx_clear(void)
+{
+	rx_read = rx_write;
+	xa_rx_error_streak = 0;
+}
+
+int xa_usb_quiesce(struct xa_usb *usb, void *node, u32 epoch)
+{
+	struct xa_xfer *transfers[2 + XA_XFER_IN_COUNT * 2] = { &usb->ctrl, &usb->bulk_out };
+	u64 deadline = xa_now_ms() + XA_CANCEL_TIMEOUT_MS;
+
+	if (usb->node != node || usb->epoch != epoch || usb->gone)
+		return -XA_ENODEV;
+	usb->paused = true;
+	xa_usb_out_async(usb, false);
+	for (int i = 0; i < XA_XFER_IN_COUNT; i++) {
+		transfers[2 + 2 * i] = &usb->in_cmd[i];
+		transfers[3 + 2 * i] = &usb->in_wlan[i];
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(transfers); i++) {
+		if (usb->node != node || usb->epoch != epoch || usb->gone)
+			return -XA_ENODEV;
+		if (!transfers[i]->done)
+			post_fn(CALL_CANCEL, usb, node, transfers[i], NULL, epoch);
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(transfers); i++) {
+		while (!transfers[i]->done) {
+			if (usb->node != node || usb->epoch != epoch || usb->gone)
+				return -XA_ENODEV;
+			if (xa_now_ms() >= deadline)
+				return -XA_ETIMEDOUT;
+			xa_sleep_ms(1);
+		}
+	}
+	return usb->node == node && usb->epoch == epoch && !usb->gone ? 0 : -XA_ENODEV;
+}
+
+int xa_usb_recover(struct xa_usb *usb, void *node, u32 epoch)
+{
+	int status = xa_usb_quiesce(usb, node, epoch);
+
+	if (!status)
+		post_fn(CALL_RESET, usb, node, NULL, NULL, epoch);
+	return status;
+}
+
 /* a transfer that never completed: cancel it and wait until Usbd has let go of it */
-static int cancel(struct xa_usb *usb, struct xa_xfer *x)
+static int cancel(struct xa_usb *usb, struct xa_xfer *x, u32 epoch)
 {
 	u64 until = xa_now_ms() + XA_CANCEL_TIMEOUT_MS;
 	const u8 *buf = x->c.t.buffer;
 
 	xa_log("usb: cancelling a %u-byte transfer (endpoint block %08x, header %08x)\n",
 	       x->c.t.length, x->c.t.endpoint, buf && x->c.t.length >= 4 ? get_le32(buf) : 0);
-	post(CALL_CANCEL, usb, usb->node, x);
+	post_fn(CALL_CANCEL, usb, usb->node, x, NULL, epoch);
 	while (!x->done) {
-		if (usb->gone)
+		if (usb->gone || usb->epoch != epoch)
 			return -XA_ENODEV;
 		if (xa_now_ms() > until) {
 			/* Usbd still owns the block: no transfer or reset is safe from here on */
@@ -329,23 +393,27 @@ static int cancel(struct xa_usb *usb, struct xa_xfer *x)
 		xa_sleep_ms(1);
 	}
 	BARRIER();
+	if (usb->gone || usb->epoch != epoch)
+		return -XA_ENODEV;
 	xa_log("usb: timed-out transfer cancelled (status %08x)\n", (u32)x->status);
 	return -XA_ETIMEDOUT;
 }
 
 /* sleeps until the transfer completes; 0, or a negative error */
-static int wait_done(struct xa_usb *usb, struct xa_xfer *x)
+static int wait_done(struct xa_usb *usb, struct xa_xfer *x, u32 epoch)
 {
 	u64 until = xa_now_ms() + XA_USB_TIMEOUT_MS;
 
 	while (!x->done) {
-		if (usb->gone)
+		if (usb->gone || usb->epoch != epoch)
 			return -XA_ENODEV;
 		if (xa_now_ms() > until)
-			return cancel(usb, x);
+			return cancel(usb, x, epoch);
 		xa_sleep_ms(1);
 	}
 	BARRIER();
+	if (usb->gone || usb->epoch != epoch)
+		return -XA_ENODEV;
 	if (x->status < 0)
 		return usb->gone ? -XA_ENODEV : -XA_EIO;
 	return 0;
@@ -355,8 +423,11 @@ int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
 		u16 index, void *data, u16 len)
 {
 	struct xa_xfer *x = &usb->ctrl;
+	u32 epoch = usb->epoch;
 	int err;
 
+	if (!usb->node || usb->gone || usb->broken || usb->paused)
+		return -XA_ENODEV;
 	if (len > sizeof(ctrl_bounce))
 		return -XA_EINVAL;
 	if (!(request_type & USB_DIR_IN) && len)
@@ -369,9 +440,9 @@ int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
 
 	/* no buffer without data: Usbd builds a data stage whenever the buffer pointer is
 	 * set, even for 0 bytes, and the device never completes such a request */
-	err = xa_usb_queue(usb, x, len ? ctrl_bounce : NULL, len);
+	err = usb_queue(usb, x, len ? ctrl_bounce : NULL, len, epoch);
 	if (!err)
-		err = wait_done(usb, x);
+		err = wait_done(usb, x, epoch);
 	if (err)
 		return err;
 	if ((request_type & USB_DIR_IN) && len)
@@ -379,105 +450,130 @@ int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
 	return len;
 }
 
-/* Steady-state OUT queue. The driver thread must never block on an OUT (Aurora delays the
- * completion and the whole RX pipeline stalls behind it), but OUT must also stay reliable
- * and ordered: dropping GIP association/auth packets breaks the controller session. So
- * the thread only appends a payload to this FIFO; a single transfer is kept in flight on
- * the one OUT endpoint, and each completion submits the next (chained on Usbd's DPC). One
- * in flight also keeps the kernel's unlocked qTD free-list from being over-used. Bring-up
- * (firmware/radio) stays synchronous (xa_out_async=0), where blocking is fine. */
-#define OUT_FIFO 64 /* a power of two */
-#define OUT_BUF 2048 /* control/data + 8 ms stereo audio frames (~1608 B total) */
-static u8 out_fifo_buf[OUT_FIFO][OUT_BUF] __attribute__((aligned(128)));
-static u16 out_fifo_len[OUT_FIFO];
-static volatile u32 out_head, out_tail; /* head: driver thread; tail: Usbd DPC */
-static volatile u32 out_inflight;       /* DPC-owned: a transfer is on the endpoint */
+/* Control keeps its own FIFO. Only one transfer is in flight on the shared endpoint,
+ * so Usbd never takes ownership of two OUT blocks. Audio can wait behind control or
+ * expire, but cannot fill the control FIFO. */
+static struct xa_out_packet out_control_packets[64], out_audio_packets[8];
+static struct xa_out_queue out_control = { out_control_packets, ARRAY_SIZE(out_control_packets), 0, 0 };
+static struct xa_out_queue out_audio = { out_audio_packets, ARRAY_SIZE(out_audio_packets), 0, 0 };
+static struct xa_out_queue *volatile out_inflight;
 static struct xa_usb *out_usb;
-volatile int xa_out_async;
+static u32 out_epoch;
+static volatile u32 out_started_ms, out_error_streak;
+static volatile u32 out_control_rejected, out_audio_rejected, out_audio_expired;
+static volatile u32 out_errors, out_audio_completed;
+static volatile bool out_async;
 
-/* submit the FIFO's tail entry on the one OUT endpoint; call only on Usbd's DPC */
+/* All submissions and completions are on Usbd's DPC. */
 static void out_submit_tail(void)
 {
+	struct xa_out_packet *packet;
+	struct xa_out_queue *queue;
 	struct xa_xfer *x;
-	u32 i;
+	u32 now, expired = 0;
 
-	if (out_inflight || out_head == out_tail)
+	if (!out_async || out_inflight || !out_usb || !out_usb->node ||
+	    out_usb->epoch != out_epoch || out_usb->gone || out_usb->broken || out_usb->paused)
 		return;
-	if (!out_usb || !out_usb->node || out_usb->gone || out_usb->broken)
+	now = (u32)xa_now_ms();
+	queue = xa_out_next(&out_control, &out_audio, now, &expired);
+	out_audio_expired += expired;
+	if (!queue)
 		return;
-	i = out_tail % OUT_FIFO;
+	packet = &queue->packets[queue->tail % queue->capacity];
 	x = &out_usb->bulk_out;
-	x->c.t.buffer = out_fifo_buf[i];
-	x->c.t.length = out_fifo_len[i];
+	x->c.t.buffer = packet->data;
+	x->c.t.length = packet->length;
 	x->c.t.flags = 1;
 	x->c.t.callback = (void *)XaTransferDone;
 	x->c.t.saved_endpoint = x->c.t.endpoint;
 	x->done = 0;
-	out_inflight = 1;
+	out_started_ms = now;
+	out_inflight = queue;
 	BARRIER();
 	usbd.queue_async_transfer(out_usb->node, x);
 }
 
-/* the OUT just completed: drop it from the FIFO and send the next (on Usbd's DPC) */
-static void out_fifo_on_complete(struct usbd_transfer *t)
+static void out_fifo_on_complete(struct usbd_transfer *t, long status)
 {
-	if (!xa_out_async || !out_usb || t != (struct usbd_transfer *)&out_usb->bulk_out)
+	struct xa_out_queue *queue = out_inflight;
+
+	if (!queue || !out_usb || t != &out_usb->bulk_out.c.t)
 		return;
-	out_tail++;
-	out_inflight = 0;
+	if (status >= 0) {
+		out_error_streak = 0;
+		if (queue == &out_audio)
+			out_audio_completed++;
+	} else if ((u32)status != STATUS_CANCELLED && !out_usb->gone && !out_usb->paused) {
+		out_errors++;
+		out_error_streak++;
+	}
+	xa_out_pop(queue);
+	out_inflight = NULL;
 	BARRIER();
 	out_submit_tail();
 }
 
-static void out_kick(void *arg) /* CALL_RUN on the DPC: start the FIFO if idle */
+void xa_usb_out_async(struct xa_usb *usb, bool enable)
 {
-	(void)arg;
-	out_submit_tail();
-}
-
-void xa_usb_out_async(int on)
-{
-	out_head = out_tail = out_inflight = 0;
+	if (enable) {
+		out_control.head = out_control.tail = 0;
+		out_audio.head = out_audio.tail = 0;
+		out_error_streak = 0;
+		out_usb = usb;
+		out_epoch = usb->epoch;
+	}
 	BARRIER();
-	xa_out_async = on;
+	out_async = enable;
 }
 
-u32 xa_usb_out_used(void)
+bool xa_usb_out_failed(void)
 {
-	return out_head - out_tail;
+	return out_error_streak >= 3 ||
+	       (out_inflight && (u32)xa_now_ms() - out_started_ms >= XA_USB_TIMEOUT_MS);
 }
 
-int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len)
+void xa_usb_out_stats(struct xa_usb_out_stats *out)
+{
+	out->control_pending = out_async ? xa_out_pending(&out_control) : 0;
+	out->audio_pending = out_async ? xa_out_pending(&out_audio) : 0;
+	out->control_rejected = out_control_rejected;
+	out->audio_dropped = out_audio_rejected + out_audio_expired;
+	out->errors = out_errors;
+	out->audio_completed = out_audio_completed;
+}
+
+int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len, bool audio)
 {
 	struct xa_xfer *x;
+	u32 epoch = usb->epoch;
 	int err;
 
 	(void)ep; /* the adapter has one OUT endpoint in use, opened at AddDevice */
-
-	if (xa_out_async) {
-		u32 i;
-
-		if (len > OUT_BUF)
-			return -XA_EINVAL;
-		if (out_head - out_tail >= OUT_FIFO)
-			return 0; /* FIFO full (32 deep): only happens under extreme overload */
-		i = out_head % OUT_FIFO;
-		memcpy(out_fifo_buf[i], data, len);
-		out_fifo_len[i] = (u16)len;
-		out_usb = usb;
-		BARRIER();
-		out_head++;
-		xa_usbd_run(out_kick, NULL); /* kick the FIFO on the DPC (never blocks the thread) */
-		return 0;
+	if (!usb->node || usb->gone || usb->broken || usb->paused)
+		return -XA_ENODEV;
+	if (out_async) {
+		if (usb != out_usb || usb->epoch != out_epoch)
+			return -XA_ENODEV;
+		err = xa_out_enqueue(audio ? &out_audio : &out_control, data, len, (u32)xa_now_ms());
+		if (err == -XA_ENOSPC) {
+			if (audio)
+				out_audio_rejected++;
+			else
+				out_control_rejected++;
+		}
+		if (!err)
+			ke_dpc.insert(&call_dpc, 0, 0);
+		return err;
 	}
 
 	x = &usb->bulk_out;
-	if (len > (int)sizeof(out_bounce))
+	if (len <= 0 || len > (int)sizeof(out_bounce))
 		return -XA_EINVAL;
 	memcpy(out_bounce, data, len);
-	err = xa_usb_queue(usb, x, out_bounce, len);
+	err = usb_queue(usb, x, out_bounce, len, epoch);
 	if (!err)
-		err = wait_done(usb, x);
+		err = wait_done(usb, x, epoch);
 	return err;
 }
 
