@@ -17,7 +17,7 @@ The driver supports buttons, sticks, triggers, vibration, and the Guide button. 
 
 ## Installation
 
-1. Download or clone this repository and keep its folder structure. Use the current `xa.xex` from the [packaged build](dist/xadapter/recovery-diagnostics/Apps/xadapter/xa.xex).
+1. Download or clone this repository and keep its folder structure. Use the current `xa.xex` from the [packaged build](dist/xadapter/audio-buffering/Apps/xadapter/xa.xex).
 2. On Windows, run [get-firmware.cmd](xadapter/get-firmware.cmd) from the `xadapter` folder. It downloads both firmware files from Microsoft, verifies their checksums, and saves them in `xadapter\Apps\xadapter`.
 3. Copy `xa.xex` into that same folder. Copy the generated `Apps` folder to the root of the USB drive so it contains these files.
 
@@ -45,7 +45,7 @@ The driver supports buttons, sticks, triggers, vibration, and the Guide button. 
 - **Switch back from a PC.** Put the controller in pairing mode. If the adapter is idle, it keeps listening for pairing requests. If another controller is connected, press the pairing button on the adapter to open a pairing window.
 - **Use a headset.** Plug it into the controller while the console is running. Game audio starts streaming after the driver negotiates the connection. Unplugging the headset releases the audio capture.
 
-The packaged build passed local tests for reconnection, audio routing, and simulated USB recovery. Headset playback and automatic recovery still need verification on a physical console.
+Headset playback was observed on a physical console. The current build adds buffering to reduce gaps observed in that session. It passed local tests for audio buffering, reconnection, and simulated USB recovery.
 
 ## Troubleshooting
 

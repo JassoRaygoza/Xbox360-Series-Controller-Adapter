@@ -19,7 +19,7 @@
 
 #define RENDER_CHANNELS 6u
 #define RENDER_STRIDE 256u
-#define AUDIO_RING_FRAMES 4096u /* power of two (~85 ms capacity) */
+#define AUDIO_RING_FRAMES 8192u /* power of two, with spare capacity during stalls */
 #define AUDIO_ROUTE_RETRY_MS 1000u
 
 struct render_mec_client {
@@ -48,7 +48,8 @@ static void *volatile g_mec_handle;
 static struct kevent360 g_audio_event __attribute__((aligned(8)));
 static volatile u32 g_streaming;
 static volatile u32 g_cb_calls;
-static volatile u32 g_audio_dropped;
+static volatile u32 g_overrun_frames; /* capture callback only */
+static u32 g_trimmed_frames;           /* driver thread only */
 static volatile u32 g_peak_q15;
 static volatile u32 g_nonzero_cbs;
 static volatile u32 g_cap_other_ret;
@@ -141,7 +142,7 @@ __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
 	w = g_write;
 	r = g_read;
 	if ((w - r) > AUDIO_RING_FRAMES - RENDER_STRIDE) {
-		g_audio_dropped += RENDER_STRIDE;
+		g_overrun_frames += RENDER_STRIDE;
 		return;
 	}
 
@@ -185,7 +186,7 @@ __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
 	w += RENDER_STRIDE;
 	g_write = w;
 
-	if ((w - r) >= XA_AUDIO_PKT_FRAMES)
+	if ((w - r) >= XA_AUDIO_READY_FRAMES)
 		KeSetEvent((KEVENT *)&g_audio_event, 1, 0);
 }
 
@@ -274,38 +275,20 @@ bool xa_audio_update(bool wanted)
 	return true;
 }
 
-u32 xa_audio_avail(void)
+bool xa_audio_next_packet(u8 *dst)
 {
-	u32 w = g_write;
-	u32 r = g_read;
-
-	return w - r;
-}
-
-void xa_audio_trim(u32 max_keep_frames)
-{
-	u32 w = g_write;
-	u32 r = g_read;
-	u32 avail = w - r;
-
-	if (avail > max_keep_frames) {
-		u32 keep = XA_AUDIO_PKT_FRAMES * 2u; /* 16 ms steady headroom */
-		if (keep > max_keep_frames)
-			keep = max_keep_frames;
-		g_audio_dropped += avail - keep;
-		g_read = w - keep;
-		BARRIER();
-	}
-}
-
-int xa_audio_pop_48k_stereo(u8 *dst, u32 frames)
-{
+	const u32 frames = XA_AUDIO_PKT_FRAMES;
 	u32 r = g_read;
 	u32 w = g_write;
+	u32 pending = w - r;
 	u32 at, first;
+	u32 skip;
 
-	if ((w - r) < frames)
-		return 0;
+	if (pending < XA_AUDIO_READY_FRAMES)
+		return false;
+	skip = xa_audio_skip_frames(pending);
+	g_trimmed_frames += skip;
+	r += skip;
 	BARRIER();
 	at = r & (AUDIO_RING_FRAMES - 1u);
 	first = MIN(frames, AUDIO_RING_FRAMES - at);
@@ -314,7 +297,7 @@ int xa_audio_pop_48k_stereo(u8 *dst, u32 frames)
 		memcpy(dst + first * 4u, &g_ring[0], (frames - first) * 4u);
 	BARRIER();
 	g_read = r + frames;
-	return 1;
+	return true;
 }
 
 void xa_audio_wait(u32 timeout_ms)
@@ -331,7 +314,14 @@ void xa_audio_stats(volatile u32 *cb_calls, volatile u32 *registered, volatile u
 	if (registered)
 		*registered = g_mec_handle != NULL ? 1u : 0u;
 	if (dropped)
-		*dropped = g_audio_dropped;
+		*dropped = g_overrun_frames + g_trimmed_frames;
+}
+
+void xa_audio_buffer_stats(u32 *pending, u32 *trimmed, u32 *overrun)
+{
+	*pending = g_streaming ? g_write - g_read : 0;
+	*trimmed = g_trimmed_frames;
+	*overrun = g_overrun_frames;
 }
 
 void xa_audio_diag(volatile u32 *peak_q15, volatile u32 *nonzero_cbs, volatile u32 *cap_other_ret)

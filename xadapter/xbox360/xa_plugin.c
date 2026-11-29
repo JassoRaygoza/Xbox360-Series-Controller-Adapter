@@ -210,14 +210,16 @@ struct xa_status {
 	struct xa_usb_out_stats out;
 	u32 recovery_attempts, recovery_reason;
 	s32 recovery_result; /* 0: waiting for Usbd, 1: running again, negative: failure */
+	u32 pcm_pending, pcm_trimmed, pcm_overrun;
 };
 
 _Static_assert(__builtin_offsetof(struct xa_status, audio_registered) == 228, "xa.py audio offset");
 _Static_assert(__builtin_offsetof(struct xa_status, headsets_present) == 264, "xa.py diagnostics offset");
+_Static_assert(__builtin_offsetof(struct xa_status, pcm_pending) == 308, "xa.py audio buffer offset");
 
 __attribute__((used)) struct xa_status g_xa = {
 	.magic = 0x58413336 /* XA36 */,
-	.version = 2,
+	.version = 3,
 	.hold = 0, /* xa.py hold 1 turns it on */
 	.no_led = 0,
 };
@@ -955,10 +957,7 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 		if (streaming) {
 			static u8 audio_frame[XA_AUDIO_PKT_FRAMES * 4u];
 
-			xa_audio_trim(XA_AUDIO_PKT_FRAMES * 3u);
-			for (int n = 0; n < 3 && xa_audio_avail() >= XA_AUDIO_PKT_FRAMES; n++) {
-				if (!xa_audio_pop_48k_stereo(audio_frame, XA_AUDIO_PKT_FRAMES))
-					break;
+			for (int n = 0; n < 3 && xa_usb_has_audio_room(ready) && xa_audio_next_packet(audio_frame); n++) {
 				for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
 					struct gip_client *gc =
 						g_dongle.clients[i] ? g_dongle.clients[i]->priv : NULL;
@@ -979,6 +978,7 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 		g_xa.audio_streaming = streaming ? 1u : 0u;
 		xa_usb_out_stats(&g_xa.out);
 		xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
+		xa_audio_buffer_stats(&g_xa.pcm_pending, &g_xa.pcm_trimmed, &g_xa.pcm_overrun);
 		xa_audio_diag(&g_xa.audio_peak_q15, &g_xa.audio_nonzero_cbs,
 			      &g_xa.audio_cap_other_ret);
 		service_commands();
@@ -990,6 +990,7 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 	xa_audio_update(false);
 	g_xa.headsets_present = g_xa.headsets_ready = g_xa.audio_streaming = 0;
 	xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
+	xa_audio_buffer_stats(&g_xa.pcm_pending, &g_xa.pcm_trimmed, &g_xa.pcm_overrun);
 	xa_usb_out_async(&g_usb, false);
 	xa_usb_out_stats(&g_xa.out);
 	return reason;

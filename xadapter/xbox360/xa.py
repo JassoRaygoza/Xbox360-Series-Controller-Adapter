@@ -41,7 +41,8 @@ RECOVERY_REASONS = {0: "none", 1: "malformed wireless frames", 2: "USB input fai
                     3: "USB output failed or stalled", 4: "USB transfer timeout", 5: "requested reset"}
 STATUS_MAGIC = 0x58413336
 OFF_AUDIO, OFF_DIAGNOSTICS = 228, 264
-PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "recovery-diagnostics", "status-address.txt")
+OFF_AUDIO_BUFFER = 308
+PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "audio-buffering", "status-address.txt")
 OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
@@ -262,6 +263,10 @@ def read_status(x, addr):
                                "control_rejected", "audio_dropped", "out_errors", "audio_completed",
                                "recovery_attempts", "recovery_reason", "recovery_result"), extra))
             status["recovery_result"] = signed(status["recovery_result"])
+    if w[1] >= 3:
+        buffer = x.u32s(addr + OFF_AUDIO_BUFFER, 3)
+        if buffer:
+            status.update(zip(("pcm_pending", "pcm_trimmed", "pcm_overrun"), buffer))
     return status
 
 
@@ -304,6 +309,8 @@ def print_status(s):
               f"USB queue dropped {s['audio_dropped']}, PCM frames dropped {s['pcm_dropped']}")
         print(f"USB output pending control/audio {s['control_pending']}/{s['audio_pending']}, "
               f"control queue rejected {s['control_rejected']}, transfer errors {s['out_errors']}")
+    if "pcm_pending" in s:
+        print(f"PCM buffer {s['pcm_pending']} frames, trimmed {s['pcm_trimmed']}, capture overrun {s['pcm_overrun']}")
     for i, p in enumerate(s["pads"]):
         if p["conn"]:
             print(pad_line(i, p))

@@ -533,6 +533,11 @@ bool xa_usb_out_failed(void)
 	       (out_inflight && (u32)xa_now_ms() - out_started_ms >= XA_USB_TIMEOUT_MS);
 }
 
+bool xa_usb_has_audio_room(u32 packets)
+{
+	return out_async && xa_out_pending(&out_audio) + packets <= out_audio.capacity;
+}
+
 void xa_usb_out_stats(struct xa_usb_out_stats *out)
 {
 	out->control_pending = out_async ? xa_out_pending(&out_control) : 0;

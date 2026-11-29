@@ -53,6 +53,7 @@ void xa_usbd_run(void (*fn)(void *), void *arg);
 /* Enable after bring-up. Disabling stops new submissions without recycling an in-flight buffer. */
 void xa_usb_out_async(struct xa_usb *usb, bool enable);
 bool xa_usb_out_failed(void);
+bool xa_usb_has_audio_room(u32 packets);
 
 struct xa_usb_out_stats {
 	u32 control_pending, audio_pending, control_rejected, audio_dropped;
