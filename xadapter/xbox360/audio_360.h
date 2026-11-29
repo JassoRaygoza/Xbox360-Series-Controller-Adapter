@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * System-wide Xbox 360 game audio capture (xboxkrnl MEC ordinals 800/801/802)
- * with integer-only IEEE-754 float -> S16_LE 5.1-to-stereo downmix for DPC safety.
+ * with integer-only conversion for DPC safety. Mixing runs on the driver thread.
  */
 #pragma once
 
@@ -13,6 +13,13 @@
 #define XA_AUDIO_READY_FRAMES (XA_AUDIO_RESERVE_FRAMES + XA_AUDIO_PKT_FRAMES)
 #define XA_AUDIO_HIGH_WATER_FRAMES (8u * XA_AUDIO_PKT_FRAMES) /* 64 ms */
 #define XA_AUDIO_TRIM_TARGET_FRAMES (5u * XA_AUDIO_PKT_FRAMES) /* 40 ms */
+
+enum xa_audio_mode {
+	XA_AUDIO_AUTO, XA_AUDIO_STEREO, XA_AUDIO_BINAURAL, XA_AUDIO_MODE_COUNT,
+};
+
+enum xa_audio_mode xa_audio_parse_mode(const u8 *data, u32 length);
+const char *xa_audio_mode_name(enum xa_audio_mode mode);
 
 /* Keep normal capture bursts intact. After a longer stall discard whole packets. */
 static inline u32 xa_audio_skip_frames(u32 pending)
@@ -29,7 +36,7 @@ bool xa_audio_update(bool wanted);
 int xa_audio_shutdown(void);
 
 /* Read one 8 ms packet while keeping a reserve for uneven capture callbacks. */
-bool xa_audio_next_packet(u8 *dst);
+bool xa_audio_next_packet(u8 *stereo, u8 *binaural, enum xa_audio_mode mode, bool *spatial);
 
 /* Wait until at least 384 frames are available or timeout_ms elapses. */
 void xa_audio_wait(u32 timeout_ms);

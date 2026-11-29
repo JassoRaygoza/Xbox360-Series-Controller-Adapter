@@ -13,6 +13,7 @@
   xa.py aurora              go back to Aurora
   xa.py watch [SECONDS]     follow the plugin's log, pad, headset and recovery states
   xa.py status              show the adapter, headset, audio and USB queues
+  xa.py audio MODE          select auto, stereo or binaural until the next boot
   xa.py reclaim             re-enumerate the adapter held by the xa_m3 probe, so xa gets it
   xa.py pair                turn pairing on
   xa.py unload              tear down and unload the plugin (then reload without a reboot)
@@ -42,7 +43,9 @@ RECOVERY_REASONS = {0: "none", 1: "malformed wireless frames", 2: "USB input fai
 STATUS_MAGIC = 0x58413336
 OFF_AUDIO, OFF_DIAGNOSTICS = 228, 264
 OFF_AUDIO_BUFFER = 308
-PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "audio-buffering", "status-address.txt")
+OFF_AUDIO_PROFILES, OFF_AUDIO_MODE_COMMAND = 320, 332
+AUDIO_PROFILES = {"auto": 0, "stereo": 1, "binaural": 2}
+PACKAGED_STATUS = os.path.join(HERE, "..", "..", "dist", "xadapter", "audio-profiles", "status-address.txt")
 OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
@@ -267,6 +270,10 @@ def read_status(x, addr):
         buffer = x.u32s(addr + OFF_AUDIO_BUFFER, 3)
         if buffer:
             status.update(zip(("pcm_pending", "pcm_trimmed", "pcm_overrun"), buffer))
+    if w[1] >= 4:
+        profiles = x.u32s(addr + OFF_AUDIO_PROFILES, 3)
+        if profiles:
+            status.update(zip(("audio_profile", "audio_active_profile", "stereo_headsets"), profiles))
     return status
 
 
@@ -285,8 +292,45 @@ def health_lines(status):
     else:
         recovery = "waiting for adapter" if result == 0 else "running again" if result == 1 else f"failed ({result})"
     cause = RECOVERY_REASONS.get(status["recovery_reason"], "unknown")
-    return [f"headsets {status['headsets']} detected, {status['headsets_ready']} ready; capture {capture}; stream {route}",
-            f"recovery {recovery}, reason {cause}, attempts {status['recovery_attempts']}"]
+    lines = [f"headsets {status['headsets']} detected, {status['headsets_ready']} ready; capture {capture}; stream {route}",
+             f"recovery {recovery}, reason {cause}, attempts {status['recovery_attempts']}"]
+    if "audio_profile" in status:
+        names = dict(zip(AUDIO_PROFILES.values(), AUDIO_PROFILES.keys()))
+        requested = names.get(status["audio_profile"], "unknown")
+        active = names.get(status["audio_active_profile"], "unknown") if status["audio_active_profile"] else "idle"
+        lines.append(f"audio profile {requested}, active {active}, stereo headsets {status['stereo_headsets']}")
+    return lines
+
+
+def set_audio_profile(x, addr, mode):
+    header = x.u32s(addr, 2)
+    if not header or header[0] != STATUS_MAGIC or header[1] < 4:
+        raise SystemExit("Start the Xbox with the audio profiles build before changing the mode.")
+    selected = AUDIO_PROFILES[mode]
+    reply = x.setu32(addr + OFF_AUDIO_MODE_COMMAND, selected + 1)
+    if not reply.startswith("200"):
+        raise SystemExit(f"XBDM rejected the audio profile: {reply}")
+    for _ in range(20):
+        profile = x.u32s(addr + OFF_AUDIO_PROFILES, 1)
+        if profile and profile[0] == selected:
+            print(f"Audio profile set to {mode} until the next boot.")
+            return
+        time.sleep(0.05)
+    raise SystemExit("The driver did not acknowledge the audio profile change.")
+
+
+def diagnostic_addresses():
+    addresses = [status_addr(read_only=True)]
+    for build in ("audio-buffering", "recovery-diagnostics"):
+        path = os.path.join(os.path.dirname(os.path.dirname(PACKAGED_STATUS)), build, "status-address.txt")
+        try:
+            with open(path, encoding="ascii") as address:
+                previous = int(address.read().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        if previous not in addresses:
+            addresses.append(previous)
+    return addresses
 
 
 def pad_line(i, p):
@@ -398,16 +442,20 @@ def main():
             print("no answer from the driver thread")
     elif step == "led":
         print(Xbdm().setu32(status_addr() + 200, 0 if int(sys.argv[2]) else 1))
+    elif step == "audio":
+        if len(sys.argv) != 3 or sys.argv[2] not in AUDIO_PROFILES:
+            raise SystemExit("usage: xa.py audio auto|stereo|binaural")
+        set_audio_profile(Xbdm(), status_addr(read_only=True), sys.argv[2])
     elif step in ("watch", "status"):
-        addr = status_addr(read_only=True)
+        addresses = diagnostic_addresses()
         secs = float(sys.argv[2]) if len(sys.argv) > 2 else (0 if step == "status" else 120)
         since, last_pads, last_health, until = 0, None, None, time.time() + secs
         while True:
             try:
                 x = Xbdm()
-                s = read_status(x, addr)
+                s = next((data for addr in addresses if (data := read_status(x, addr)) is not None), None)
                 if s is None:
-                    print(f"xa status block not found at {addr:08x} (plugin loaded?)")
+                    print("xa status block not found. Check that the plugin is loaded.")
                 else:
                     since, text = read_log(x, s["log"], since)
                     if text:

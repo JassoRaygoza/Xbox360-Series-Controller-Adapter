@@ -211,15 +211,19 @@ struct xa_status {
 	u32 recovery_attempts, recovery_reason;
 	s32 recovery_result; /* 0: waiting for Usbd, 1: running again, negative: failure */
 	u32 pcm_pending, pcm_trimmed, pcm_overrun;
+	u32 audio_mode, audio_active_mode, stereo_headsets;
+	volatile u32 cmd_audio_mode; /* 1 + enum xa_audio_mode, or zero */
 };
 
 _Static_assert(__builtin_offsetof(struct xa_status, audio_registered) == 228, "xa.py audio offset");
 _Static_assert(__builtin_offsetof(struct xa_status, headsets_present) == 264, "xa.py diagnostics offset");
 _Static_assert(__builtin_offsetof(struct xa_status, pcm_pending) == 308, "xa.py audio buffer offset");
+_Static_assert(__builtin_offsetof(struct xa_status, audio_mode) == 320, "xa.py audio profile offset");
+_Static_assert(__builtin_offsetof(struct xa_status, cmd_audio_mode) == 332, "xa.py audio command offset");
 
 __attribute__((used)) struct xa_status g_xa = {
 	.magic = 0x58413336 /* XA36 */,
-	.version = 3,
+	.version = 4,
 	.hold = 0, /* xa.py hold 1 turns it on */
 	.no_led = 0,
 };
@@ -517,8 +521,8 @@ static const struct xa_dongle_ops dongle_ops = {
 
 /* ---- driver thread ------------------------------------------------------------------------- */
 
-/* the firmware at path, or NULL (*status: why) */
-static u8 *load_firmware_at(const char *path, u32 *len, NTSTATUS *status)
+/* Read up to limit bytes from path. Return NULL if the file cannot be opened. */
+static u8 *load_file_at(const char *path, u32 limit, u32 *len, NTSTATUS *status)
 {
 	ANSI_STRING name = { (u16)strlen(path), (u16)(strlen(path) + 1), (char *)path };
 	OBJECT_ATTRIBUTES attrs = { 0, &name, OBJ_CASE_INSENSITIVE };
@@ -538,18 +542,17 @@ static u8 *load_firmware_at(const char *path, u32 *len, NTSTATUS *status)
 	*status = st;
 	if ((s32)st < 0)
 		return NULL;
-	buf = malloc(FIRMWARE_MAX);
-	while (buf && total < FIRMWARE_MAX) {
+	buf = malloc(limit);
+	while (buf && total < limit) {
 		int64_t offset = total;
 
-		st = NtReadFile(file, 0, 0, 0, &io, buf + total, FIRMWARE_MAX - total, &offset);
+		st = NtReadFile(file, 0, 0, 0, &io, buf + total, limit - total, &offset);
 		if ((s32)st < 0 || !io.Information)
 			break;
 		total += io.Information;
 	}
 	NtClose(file);
 	*len = total;
-	xa_log("xa: firmware %u bytes from %s\n", total, path);
 	return buf;
 }
 
@@ -592,11 +595,11 @@ static int module_dir(char *out)
 	return slash + 1;
 }
 
-/* the firmware named name from the first place that has it; NULL if none does. The places
- * tried are logged the first time only, as the boot retries call this every second. */
-static u8 *load_firmware(const char *name, u32 *len, bool *logged_once)
+/* Search the plugin folder and the standard adapter paths. Firmware retries report
+ * a missing file once. Optional settings pass NULL to keep discovery quiet. */
+static u8 *load_driver_file(const char *name, u32 limit, u32 *len, bool *logged_once)
 {
-	bool logged = *logged_once;
+	bool report = logged_once && !*logged_once;
 	char path[FIRMWARE_PATH_MAX];
 	NTSTATUS st;
 	u8 *fw;
@@ -604,11 +607,14 @@ static u8 *load_firmware(const char *name, u32 *len, bool *logged_once)
 
 	n = module_dir(path);
 	if (n > 0 && path_append(path, n, name) > 0) {
-		if ((fw = load_firmware_at(path, len, &st)))
+		if ((fw = load_file_at(path, limit, len, &st))) {
+			if (logged_once)
+				xa_log("xa: firmware %u bytes from %s\n", *len, path);
 			return fw;
-		if (!logged)
+		}
+		if (report)
 			xa_log("xa: no firmware at %s (%08x)\n", path, (u32)st);
-	} else if (!logged) {
+	} else if (report) {
 		xa_log("xa: own path unknown, trying the default folders\n");
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(firmware_roots); i++) {
@@ -616,13 +622,18 @@ static u8 *load_firmware(const char *name, u32 *len, bool *logged_once)
 		if (n < 0 || (n = path_append(path, n, FIRMWARE_DIR)) < 0 ||
 		    path_append(path, n, name) < 0)
 			continue;
-		if ((fw = load_firmware_at(path, len, &st)))
+		if ((fw = load_file_at(path, limit, len, &st))) {
+			if (logged_once)
+				xa_log("xa: firmware %u bytes from %s\n", *len, path);
 			return fw;
-		g_xa.last_error = st;
-		if (!logged)
+		}
+		if (logged_once)
+			g_xa.last_error = st;
+		if (report)
 			xa_log("xa: no firmware at %s (%08x)\n", path, (u32)st);
 	}
-	*logged_once = true;
+	if (logged_once)
+		*logged_once = true;
 	return NULL;
 }
 
@@ -635,7 +646,7 @@ static int load_all_firmware(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(adapters); i++) {
 		if (!g_fw[i].data) {
 			u32 len = 0;
-			u8 *fw = load_firmware(adapters[i].firmware, &len, &logged[i]);
+			u8 *fw = load_driver_file(adapters[i].firmware, FIRMWARE_MAX, &len, &logged[i]);
 
 			if (fw && len >= 1024) {
 				g_fw[i].data = fw;
@@ -645,6 +656,24 @@ static int load_all_firmware(void)
 		have += g_fw[i].data != NULL;
 	}
 	return have;
+}
+
+static void set_audio_mode(enum xa_audio_mode mode)
+{
+	g_xa.audio_mode = mode;
+	xa_log("audio: profile %s\n", xa_audio_mode_name(mode));
+}
+
+static void load_audio_mode(void)
+{
+	u32 len = 0;
+	u8 *data = load_driver_file("audio-mode.txt", 64, &len, NULL);
+	enum xa_audio_mode mode = data ? xa_audio_parse_mode(data, len) : XA_AUDIO_AUTO;
+
+	free(data);
+	if (mode == XA_AUDIO_MODE_COUNT)
+		xa_log("audio: invalid audio-mode.txt, using auto\n");
+	set_audio_mode(mode == XA_AUDIO_MODE_COUNT ? XA_AUDIO_AUTO : mode);
 }
 
 /* xbdm commands, checked wherever the thread waits */
@@ -716,6 +745,13 @@ static void do_release(void)
 static void service_commands(void)
 {
 	u32 node = g_xa.cmd_reset_node;
+	u32 mode = g_xa.cmd_audio_mode;
+
+	if (mode) {
+		g_xa.cmd_audio_mode = 0;
+		if (mode <= XA_AUDIO_MODE_COUNT)
+			set_audio_mode((enum xa_audio_mode)(mode - 1));
+	}
 
 	if (g_xa.cmd_release) {
 		g_xa.cmd_release = 0;
@@ -926,7 +962,7 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 	xa_usb_out_async(&g_usb, true);
 
 	while (!g_usb.gone && g_usb.epoch == epoch && !g_release) {
-		u32 present = 0, ready = 0;
+		u32 present = 0, ready = 0, stereo_ready = 0;
 		bool streaming;
 
 		reason = recovery_reason();
@@ -948,26 +984,41 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 			gip_poll(gc);
 			if (gc->hs.present)
 				present++;
-			if (gip_headset_streaming(gc))
+			if (gip_headset_streaming(gc)) {
 				ready++;
+				if (gc->hs.channels == 2)
+					stereo_ready++;
+			}
 		}
 		g_xa.headsets_present = present;
 		g_xa.headsets_ready = ready;
+		g_xa.stereo_headsets = stereo_ready;
 		streaming = xa_audio_update(ready != 0);
 		if (streaming) {
-			static u8 audio_frame[XA_AUDIO_PKT_FRAMES * 4u];
+			static u8 stereo_frame[XA_AUDIO_PKT_FRAMES * 4u];
+			static u8 binaural_frame[XA_AUDIO_PKT_FRAMES * 4u];
+			u8 *binaural = stereo_ready ? binaural_frame : NULL;
+			bool spatial;
 
-			for (int n = 0; n < 3 && xa_usb_has_audio_room(ready) && xa_audio_next_packet(audio_frame); n++) {
+			if (!stereo_ready || !g_xa.audio_active_mode)
+				g_xa.audio_active_mode = XA_AUDIO_STEREO;
+			for (int n = 0; n < 3 && xa_usb_has_audio_room(ready); n++) {
+				if (!xa_audio_next_packet(stereo_frame, binaural, (enum xa_audio_mode)g_xa.audio_mode, &spatial))
+					break;
+				g_xa.audio_active_mode = spatial ? XA_AUDIO_BINAURAL : XA_AUDIO_STEREO;
 				for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
 					struct gip_client *gc =
 						g_dongle.clients[i] ? g_dongle.clients[i]->priv : NULL;
 
-					if (gip_headset_streaming(gc) &&
-					    !gip_headset_send_audio(gc, audio_frame,
-								    XA_AUDIO_PKT_FRAMES))
+					if (!gip_headset_streaming(gc))
+						continue;
+					const u8 *frame = spatial && gc->hs.channels == 2 ? binaural_frame : stereo_frame;
+					if (!gip_headset_send_audio(gc, frame, XA_AUDIO_PKT_FRAMES))
 						g_xa.audio_tx_packets++;
 				}
 			}
+		} else {
+			g_xa.audio_active_mode = 0;
 		}
 		if (g_xa.cmd_audio_test_ms) {
 			u32 ms = g_xa.cmd_audio_test_ms;
@@ -989,6 +1040,7 @@ static enum xa_recovery_reason run_adapter(const u8 *fw, u32 fw_len, u32 epoch)
 	}
 	xa_audio_update(false);
 	g_xa.headsets_present = g_xa.headsets_ready = g_xa.audio_streaming = 0;
+	g_xa.stereo_headsets = g_xa.audio_active_mode = 0;
 	xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
 	xa_audio_buffer_stats(&g_xa.pcm_pending, &g_xa.pcm_trimmed, &g_xa.pcm_overrun);
 	xa_usb_out_async(&g_usb, false);
@@ -1117,6 +1169,7 @@ BODY u32 XaThreadC(void *context)
 		for (;;)
 			wait_ms(1000);
 	}
+	load_audio_mode();
 
 	/* the class driver is linked (start()'s DPC); if the adapter is already plugged in,
 	 * grab it without a replug, once the title switch that follows our load is over (the

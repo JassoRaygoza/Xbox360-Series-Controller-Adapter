@@ -1,6 +1,8 @@
 """Verify the status reader against old and extended Xbox status blocks."""
 
 import importlib.util
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import unittest
 
@@ -17,10 +19,11 @@ class Memory:
 
     def u32s(self, address, count):
         words = {
-            0: self.header,
+            0: self.header[:count],
             xa.OFF_AUDIO: (1, 1, 100, 70, 256, 32000, 80, 0),
             xa.OFF_DIAGNOSTICS: (1, 1, 2, 3, 0, 4, 0, 64, 1, 3, 0xFFFFFF92),
             xa.OFF_AUDIO_BUFFER: (896, 128, 128),
+            xa.OFF_AUDIO_PROFILES: (0, 2, 1),
         }
         result = words.get(address) if address == 0 or self.extended else None
         if result is not None:
@@ -56,6 +59,34 @@ class StatusTests(unittest.TestCase):
         status = xa.read_status(Memory(2, extended=False), 0)
         self.assertEqual(status["version"], 2)
         self.assertEqual(xa.health_lines(status), [])
+
+    def test_audio_profile_status(self):
+        status = xa.read_status(Memory(4), 0)
+        self.assertEqual(status["audio_active_profile"], 2)
+        self.assertIn("audio profile auto, active binaural, stereo headsets 1", xa.health_lines(status))
+
+    def test_reject_audio_profile_on_older_driver(self):
+        with self.assertRaises(SystemExit):
+            xa.set_audio_profile(Memory(3), 0, "binaural")
+
+    def test_set_audio_profile_on_supported_driver(self):
+        class ProfileMemory(Memory):
+            command = None
+
+            def u32s(self, address, count):
+                if address == xa.OFF_AUDIO_PROFILES and count == 1:
+                    return (self.command - 1,)
+                return super().u32s(address, count)
+
+            def setu32(self, address, value):
+                assert address == xa.OFF_AUDIO_MODE_COMMAND
+                self.command = value
+                return "200- OK"
+
+        xbox = ProfileMemory(4)
+        with redirect_stdout(StringIO()):
+            xa.set_audio_profile(xbox, 0, "binaural")
+        self.assertEqual(xbox.command, 3)
 
 
 if __name__ == "__main__":

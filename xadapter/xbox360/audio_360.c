@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Captures mixed 48 kHz 5.1 game/system audio via xboxkrnl MEC ordinals 800/801/802
- * and converts planar IEEE-754 big-endian floats to interleaved S16_LE stereo without
- * emitting any PowerPC FPU instructions (safe in DPC/interrupt contexts).
+ * and converts planar IEEE-754 big-endian floats to fixed-point PCM for the driver
+ * thread without emitting any PowerPC FPU instructions in the capture callback.
  */
 #include <string.h>
 
 #include <xecore/xboxkrnl.h>
 
 #include "../core/platform.h"
-#include "audio_360.h"
+#include "audio_mix.h"
 
 #define BARRIER() __asm__ __volatile__("lwsync" ::: "memory")
 
@@ -17,7 +17,6 @@
 #define ORD_XAudioUnregisterRenderDriverClient 801
 #define ORD_XAudioCaptureRenderDriverFrame 802
 
-#define RENDER_CHANNELS 6u
 #define RENDER_STRIDE 256u
 #define AUDIO_RING_FRAMES 8192u /* power of two, with spare capacity during stalls */
 #define AUDIO_ROUTE_RETRY_MS 1000u
@@ -74,11 +73,11 @@ static const s16 k_sine_96[96] = {
 };
 
 /* 128-byte aligned DMA/MEC capture buffer in .data */
-static u32 g_render_buf[RENDER_CHANNELS * RENDER_STRIDE] __attribute__((aligned(128))) = { 0 };
+static u32 g_render_buf[XA_PCM_CHANNELS * RENDER_STRIDE] __attribute__((aligned(128))) = { 0 };
 
-/* Ring of packed S16_LE stereo frames (4 bytes/frame stored in BE u32) */
-static u32 g_ring[AUDIO_RING_FRAMES] __attribute__((aligned(128))) = { 0 };
+static struct xa_pcm_frame g_ring[AUDIO_RING_FRAMES] __attribute__((aligned(128))) = { 0 };
 static volatile u32 g_write, g_read;
+static struct xa_audio_mix g_mix;
 
 /* Convert big-endian IEEE-754 binary32 bits to Q15 magnitude * sign with zero FPU ops. */
 static inline s32 f32_to_q15(u32 u)
@@ -97,25 +96,6 @@ static inline s32 f32_to_q15(u32 u)
 		mag = (s32)(sig >> shift);
 	}
 	return (u >> 31) ? -mag : mag;
-}
-
-static inline s32 clamp_s16(s32 v)
-{
-	if (v > 32767)
-		return 32767;
-	if (v < -32767)
-		return -32767;
-	return v;
-}
-
-static inline u32 pack_s16_le_pair(s32 l, s32 r)
-{
-	u32 ul = (u32)(u16)(s16)clamp_s16(l);
-	u32 ur = (u32)(u16)(s16)clamp_s16(r);
-
-	/* Memory bytes on BE PPC: [L_lo, L_hi, R_lo, R_hi] */
-	return ((ul & 0xffu) << 24) | (((ul >> 8) & 0xffu) << 16) |
-	       ((ur & 0xffu) << 8) | ((ur >> 8) & 0xffu);
 }
 
 __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
@@ -146,33 +126,28 @@ __attribute__((used, noinline)) void XaRenderCaptureC(void *context)
 		return;
 	}
 
-	/* Fold 5.1 (0=L, 1=R, 2=C, 3=LFE, 4=Ls, 5=Rs) using ITU-R BS.775 (-3 dB ~= 181/256) */
 	orig_test = rem_test = g_test_frames;
 	idx = w & (AUDIO_RING_FRAMES - 1u);
 	for (u32 i = 0; i < RENDER_STRIDE; i++) {
-		s32 l = f32_to_q15(g_render_buf[i]);
-		s32 r_ch = f32_to_q15(g_render_buf[RENDER_STRIDE + i]);
-		s32 c = f32_to_q15(g_render_buf[2u * RENDER_STRIDE + i]);
-		s32 ls = f32_to_q15(g_render_buf[4u * RENDER_STRIDE + i]);
-		s32 rs = f32_to_q15(g_render_buf[5u * RENDER_STRIDE + i]);
-		s32 out_l = l + (((c + ls) * 181) >> 8);
-		s32 out_r = r_ch + (((c + rs) * 181) >> 8);
-		u32 al = (u32)(out_l < 0 ? -out_l : out_l);
-		u32 ar = (u32)(out_r < 0 ? -out_r : out_r);
-		u32 m = al > ar ? al : ar;
+		s32 *frame = g_ring[idx].channel;
 
-		if (m > cb_peak)
-			cb_peak = m;
+		for (unsigned channel = 0; channel < XA_PCM_CHANNELS; channel++) {
+			s32 sample = f32_to_q15(g_render_buf[channel * RENDER_STRIDE + i]);
+			u32 level = (u32)(sample < 0 ? -sample : sample);
+
+			frame[channel] = sample;
+			if (level > cb_peak)
+				cb_peak = level;
+		}
 		if (rem_test) {
 			s32 tone = k_sine_96[g_test_phase++];
 			if (g_test_phase >= 96u)
 				g_test_phase = 0;
-			out_l += tone;
-			out_r += tone;
+			frame[XA_PCM_L] += tone;
+			frame[XA_PCM_R] += tone;
 			rem_test--;
 		}
 
-		g_ring[idx] = pack_s16_le_pair(out_l, out_r);
 		idx = (idx + 1u) & (AUDIO_RING_FRAMES - 1u);
 	}
 	if (orig_test)
@@ -270,13 +245,15 @@ bool xa_audio_update(bool wanted)
 	/* Start from clean cursor so stale buffers never play on plug-in */
 	g_next_route_retry_ms = 0;
 	g_read = g_write;
+	xa_audio_mix_reset(&g_mix);
 	BARRIER();
 	g_streaming = 1;
 	return true;
 }
 
-bool xa_audio_next_packet(u8 *dst)
+bool xa_audio_next_packet(u8 *stereo, u8 *binaural, enum xa_audio_mode mode, bool *spatial)
 {
+	static struct xa_pcm_frame packet[XA_AUDIO_PKT_FRAMES];
 	const u32 frames = XA_AUDIO_PKT_FRAMES;
 	u32 r = g_read;
 	u32 w = g_write;
@@ -292,11 +269,14 @@ bool xa_audio_next_packet(u8 *dst)
 	BARRIER();
 	at = r & (AUDIO_RING_FRAMES - 1u);
 	first = MIN(frames, AUDIO_RING_FRAMES - at);
-	memcpy(dst, &g_ring[at], first * 4u);
+	memcpy(packet, &g_ring[at], first * sizeof(*packet));
 	if (first < frames)
-		memcpy(dst + first * 4u, &g_ring[0], (frames - first) * 4u);
+		memcpy(packet + first, &g_ring[0], (frames - first) * sizeof(*packet));
 	BARRIER();
 	g_read = r + frames;
+	if (skip)
+		xa_audio_mix_reset(&g_mix);
+	*spatial = xa_audio_mix_packet(&g_mix, packet, stereo, binaural, mode);
 	return true;
 }
 
