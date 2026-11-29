@@ -36,7 +36,7 @@ typedef NTSTATUS (*XexLoadImage_t)(const char *, uint32_t, uint32_t, HMODULE *);
 #define PROC_SYSTEM          2
 #define ORD_XamLoaderLaunchTitleEx 421 /* xam.xex: launch a title with its game: mount */
 
-#define AURORA_DIR  "\\Device\\Mass0\\Apps\\Aurora"
+#define AURORA_DIR  "\\Device\\Mass0\\Aurora"
 #define AURORA_PATH AURORA_DIR "\\Aurora.xex"
 
 typedef NTSTATUS (*XamLoaderLaunchTitleEx_t)(const char *path, const char *mount,

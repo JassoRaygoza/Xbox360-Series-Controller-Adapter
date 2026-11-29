@@ -387,7 +387,7 @@ int xa_usb_ctrl(struct xa_usb *usb, u8 request_type, u8 request, u16 value,
  * in flight also keeps the kernel's unlocked qTD free-list from being over-used. Bring-up
  * (firmware/radio) stays synchronous (xa_out_async=0), where blocking is fine. */
 #define OUT_FIFO 64 /* a power of two */
-#define OUT_BUF 512 /* steady-state packets (GIP acks, rumble, beacons) are small */
+#define OUT_BUF 2048 /* control/data + 8 ms stereo audio frames (~1608 B total) */
 static u8 out_fifo_buf[OUT_FIFO][OUT_BUF] __attribute__((aligned(128)));
 static u16 out_fifo_len[OUT_FIFO];
 static volatile u32 out_head, out_tail; /* head: driver thread; tail: Usbd DPC */
@@ -440,6 +440,11 @@ void xa_usb_out_async(int on)
 	out_head = out_tail = out_inflight = 0;
 	BARRIER();
 	xa_out_async = on;
+}
+
+u32 xa_usb_out_used(void)
+{
+	return out_head - out_tail;
 }
 
 int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len)

@@ -18,6 +18,7 @@
 
 #include "../core/gip.h"
 #include "../core/platform.h"
+#include "audio_360.h"
 #include "platform_360.h"
 #include "xinput_360.h"
 
@@ -189,6 +190,15 @@ struct xa_status {
 	 * device: the next build resets it, Usbd calls our remove (on its DPC), and the
 	 * adapter re-enumerates into the new driver. State becomes XA_RELEASED, node stays. */
 	volatile u32 cmd_release;
+	volatile u32 audio_registered;
+	volatile u32 audio_streaming;
+	volatile u32 audio_cb_calls;
+	volatile u32 audio_tx_packets;
+	volatile u32 audio_dropped;
+	volatile u32 audio_peak_q15;
+	volatile u32 audio_nonzero_cbs;
+	volatile u32 audio_cap_other_ret;
+	volatile u32 cmd_audio_test_ms; /* xbdm writes >0: trigger soft 500 Hz test tone */
 };
 
 __attribute__((used)) struct xa_status g_xa = {
@@ -637,6 +647,7 @@ static void unlink_driver(void *arg)
 static void do_unload(void)
 {
 	xa_log("xa: unloading\n");
+	xa_audio_shutdown();
 	xa_usb_out_async(0);
 	g_usb.gone = 1; /* stop IN re-queue; in-flight transfers finish with done */
 	BARRIER();
@@ -664,6 +675,7 @@ static volatile int g_release; /* cmd_release seen: the main loop hands over */
 static void do_release(void)
 {
 	xa_log("xa: releasing the adapter (node %08x) to the next build\n", (u32)g_usb.node);
+	xa_audio_shutdown();
 	xa_xinput_release();         /* pads unbound in XAM, then the hooks removed */
 	xa_usbd_run(unlink_driver, NULL);
 	wait_ms(50);
@@ -826,6 +838,8 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 	xa_usb_out_async(1); /* steady state: never block the loop on an OUT */
 
 	while (!g_usb.gone && !g_usb.broken && !g_release) {
+		bool streaming = false;
+
 		drain_rx();
 		xa_dongle_poll(&g_dongle);
 		for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
@@ -840,10 +854,47 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 			if (p && xa_xinput_take_rumble((int)(p - g_xa.pads), &left, &right))
 				gip_set_rumble(gc, left, right, left, right);
 			gip_poll(gc);
+			if (gip_headset_streaming(gc))
+				streaming = true;
 		}
+		xa_audio_set_streaming(streaming);
+		if (streaming) {
+			static u8 audio_frame[XA_AUDIO_PKT_FRAMES * 4u];
+
+			xa_audio_trim(XA_AUDIO_PKT_FRAMES * 4u);
+			for (int n = 0; n < 3 && xa_audio_avail() >= XA_AUDIO_PKT_FRAMES &&
+					xa_usb_out_used() < 48u;
+			     n++) {
+				if (!xa_audio_pop_48k_stereo(audio_frame, XA_AUDIO_PKT_FRAMES))
+					break;
+				for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
+					struct gip_client *gc =
+						g_dongle.clients[i] ? g_dongle.clients[i]->priv : NULL;
+
+					if (gip_headset_streaming(gc) &&
+					    !gip_headset_send_audio(gc, audio_frame,
+								    XA_AUDIO_PKT_FRAMES))
+						g_xa.audio_tx_packets++;
+				}
+			}
+		}
+		if (g_xa.cmd_audio_test_ms) {
+			u32 ms = g_xa.cmd_audio_test_ms;
+			g_xa.cmd_audio_test_ms = 0;
+			xa_audio_trigger_test(ms);
+			xa_log("audio: test tone triggered (%u ms)\n", ms);
+		}
+		g_xa.audio_streaming = streaming ? 1u : 0u;
+		xa_audio_stats(&g_xa.audio_cb_calls, &g_xa.audio_registered, &g_xa.audio_dropped);
+		xa_audio_diag(&g_xa.audio_peak_q15, &g_xa.audio_nonzero_cbs,
+			      &g_xa.audio_cap_other_ret);
 		service_commands();
-		xa_sleep_ms(2);
+		if (streaming)
+			xa_audio_wait(5);
+		else
+			xa_sleep_ms(2);
 	}
+	xa_audio_set_streaming(false);
 	xa_usb_out_async(0); /* back to synchronous for any teardown / next bring-up */
 	if (g_usb.broken)
 		xa_log("xa: a USB transfer timed out; waiting for the adapter to be re-plugged\n");
@@ -961,6 +1012,7 @@ BODY u32 XaThreadC(void *context)
 	/* as a boot plugin we can be up before XAM or the drives: retry those */
 	for (unsigned int ms = 0; xa_xinput_init() == -XA_ENODEV && ms < BOOT_RETRY_MS; ms += 1000)
 		wait_ms(1000);
+	xa_audio_init();
 	for (unsigned int ms = 0; !load_all_firmware() && ms < BOOT_RETRY_MS; ms += 1000)
 		wait_ms(1000);
 	if (!load_all_firmware()) {

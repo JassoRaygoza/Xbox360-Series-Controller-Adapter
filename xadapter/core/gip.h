@@ -13,6 +13,8 @@
 #define GIP_AUTH_RANDOM_LEN 32
 #define GIP_AUTH_SECRET_LEN 48
 #define GIP_AUTH2_PUBKEY_LEN 64
+#define GIP_AUDIO_INTERVAL_MS 8
+#define GIP_AUDIO_MAX_FRAGMENT 1536
 
 /* gamepad state in GIP's own units */
 struct gip_gamepad_state {
@@ -62,6 +64,26 @@ struct gip_chunk_buf {
 	u8 *data;
 };
 
+struct gip_headset {
+	bool present;
+	bool identified;
+	bool is_headset;
+	bool chat_headset;
+	bool audio_ready;
+	bool got_vol_or_rx;
+	bool active;
+	u16 vendor, product;
+	u8 fmt_in, fmt_out;
+	u8 channels, sequence;
+	u32 sample_rate;
+	u16 fragment_size;
+	u16 flow_rate;
+	u64 next_power_ms;
+	u8 power_retries;
+	struct gip_chunk_buf in;
+	struct gip_chunk_buf out;
+};
+
 struct gip_client {
 	struct xa_client *xc;
 	const struct gip_ops *ops;
@@ -82,6 +104,8 @@ struct gip_client {
 	/* rumble: wanted vs. last sent (left, right, left trigger, right trigger) */
 	u8 rumble[4], rumble_sent[4];
 	u64 rumble_last;
+
+	struct gip_headset hs; /* client_id 1: 3.5 mm jack headset */
 };
 
 struct gip_client *gip_client_new(struct xa_client *xc, const struct gip_ops *ops, void *user);
@@ -92,5 +116,11 @@ void gip_rx(struct gip_client *gc, const u8 *data, int len);
 void gip_set_rumble(struct gip_client *gc, u8 left, u8 right, u8 trigger_left,
 		    u8 trigger_right);
 
-/* timers (rumble pacing); call every few milliseconds */
+/* true when an attached headset (client_id 1) is ready to receive 8 ms audio packets */
+bool gip_headset_streaming(const struct gip_client *gc);
+
+/* send one 8 ms packet (converted if needed from 384 frames of 48 kHz S16_LE stereo PCM) */
+int gip_headset_send_audio(struct gip_client *gc, const u8 *pcm_48k_stereo, u32 frames);
+
+/* timers (rumble pacing, headset power-on sequence); call every few milliseconds */
 void gip_poll(struct gip_client *gc);

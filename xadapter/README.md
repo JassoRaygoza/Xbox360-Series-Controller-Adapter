@@ -13,6 +13,8 @@
 
 </div>
 
+This snapshot includes local experimental support for stereo game audio through a controller headset. The original usage notes below describe the upstream release. See the [project README](../README.md) for the two USB builds and their verification status.
+
 Plug Microsoft's **Xbox Wireless Adapter for Windows** into your Xbox 360, pair your Series
 controllers, play. A small plugin that loads at boot drives the adapter directly from the 360
 kernel, so the controllers show up as regular XInput controllers in the dashboard, Aurora and

@@ -4,3 +4,4 @@
 *.lib binary
 *.exp binary
 *.sh text eol=lf
+dist/SHA256SUMS text eol=lf

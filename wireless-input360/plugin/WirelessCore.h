@@ -151,6 +151,7 @@ inline void Save(volatile int32_t* address, int32_t value) {
 struct Snapshot {
     bool active;
     unsigned user;
+    unsigned generation;
     unsigned char report[ReportBytes];
 };
 
@@ -169,6 +170,12 @@ public:
     bool Publish(unsigned slot, unsigned user, const unsigned char* report, bool active) {
         if (slot >= ControllerCount || (active && user >= ControllerCount)) return false;
         Slot& target = slots_[slot];
+        const uint32_t previous = (uint32_t)Load(&target.metadata);
+        uint32_t generation = previous >> 9;
+        if (active && (!(previous & 0x100) || (previous & 255) != user)) {
+            if (generation == 0x7fffff) return false; // Never reuse a binding identity.
+            ++generation;
+        }
         int32_t sequence = Load(&target.sequence);
         Save(&target.sequence, (int32_t)((uint32_t)sequence + 1));
 
@@ -179,7 +186,7 @@ public:
             memcpy(&word, bytes + 4 * i, 4);
             Save(&target.words[i], word);
         }
-        Save(&target.metadata, active ? (int32_t)(0x100 | user) : 0);
+        Save(&target.metadata, (int32_t)((generation << 9) | (active ? 0x100 | user : 0)));
         Save(&target.sequence, (int32_t)((uint32_t)sequence + 2));
         return true;
     }
@@ -201,6 +208,7 @@ public:
             if (before != Load(&source.sequence)) continue;
             next.active = (metadata & 0x100) != 0;
             next.user = metadata & 255;
+            next.generation = (uint32_t)metadata >> 9;
             memcpy(next.report, bytes, ReportBytes);
             result = next;
             return !next.active || next.user < ControllerCount;

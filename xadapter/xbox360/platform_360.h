@@ -56,6 +56,9 @@ void xa_usbd_run(void (*fn)(void *), void *arg);
  * (fire-and-forget). Off during firmware/radio bring-up, where OUT is synchronous. */
 void xa_usb_out_async(int on);
 
+/* queued entries currently waiting on the steady-state OUT FIFO */
+u32 xa_usb_out_used(void);
+
 /*
  * Bulk IN, kept flowing as xone's URBs are: each completion (on Usbd's DPC) copies the
  * received frame into a ring and re-queues the transfer at once, so the adapter can

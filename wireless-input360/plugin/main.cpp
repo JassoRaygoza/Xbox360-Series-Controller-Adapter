@@ -8,6 +8,8 @@
 #include <xkelib.h>
 #include "Detours.h"
 #include "WirelessCore.h"
+#include "GuideMenuShortcut.h"
+#include "GuideButtonPulse.h"
 #include <winsockx.h>
 #include <sys/stat.h>
 #pragma comment(lib, "xnet.lib")
@@ -78,6 +80,7 @@ Detour XamInputSetStateDetour;
 
 // Hooks publish bounded state only; the connection worker owns its socket.
 Wireless::Store controllerStore;
+Wireless::GuideButtonPulse guideButtonPulse;
 volatile int32_t vibrationState[4] = {0,0,0,0};
 volatile LONG packetNumbers[4] = {0,0,0,0};
 
@@ -174,16 +177,27 @@ void RemoveDevice(int slot) {
     if (slot < 0 || slot >= 4) return;
     Wireless::Snapshot previous;
     bool active = controllerStore.Read(slot, previous) && previous.active;
+    guideButtonPulse.Reset(slot);
     controllerStore.Publish(slot, 0, NULL, false);
     if (active && previous.user < 4) Wireless::Save(&vibrationState[previous.user], 0);
     if (active) XamUserBindDeviceCallback(0xa7553952 + slot, 0x10000005 + slot, 0, true, 0);
 }
 
+static bool PublishReport(unsigned slot, unsigned user, const unsigned char* report) {
+    if (!controllerStore.Publish(slot, user, report, true)) return false;
+    ButtonsReport buttons;
+    memcpy(&buttons, report, sizeof(buttons));
+    Wireless::Snapshot published;
+    if (controllerStore.Read(slot, published))
+        guideButtonPulse.Report(slot, published.user, published.generation, buttons.ps != 0);
+    return true;
+}
+
 bool PublishDevice(unsigned slot, const unsigned char* report) {
-    if (slot >= 4) return false;
+    if (slot >= 4 || !report) return false;
     Wireless::Snapshot previous;
     if (controllerStore.Read(slot, previous) && previous.active)
-        return controllerStore.Publish(slot, previous.user, report, true);
+        return PublishReport(slot, previous.user, report);
     uint8_t userIndex = 255;
     XamUserBindDeviceCallback(0xa7553952 + slot, 0x10000005 + slot, 0, false, &userIndex);
     if (userIndex >= 4) {
@@ -191,7 +205,8 @@ bool PublishDevice(unsigned slot, const unsigned char* report) {
         return false;
     }
     InterlockedExchange(&packetNumbers[slot], 0);
-    return controllerStore.Publish(slot, userIndex, report, true);
+    guideButtonPulse.Reset(slot);
+    return PublishReport(slot, userIndex, report);
 }
 
 int16_t ConvertToFullRange(uint8_t input, bool invert_y = false) {
@@ -201,7 +216,21 @@ int16_t ConvertToFullRange(uint8_t input, bool invert_y = false) {
 		return static_cast<int16_t>((~(input)-128) * 256);
 }
 
+static volatile LONG guideShortcutLogged[4] = {0,0,0,0};
+
+static void ApplyGuideMenuShortcut(DWORD user, DWORD flags, XINPUT_STATE* state) {
+    if (user >= 4 || !state) return;
+    if (!Wireless::RemapGuideMenu(XampInputRoutedToSysapp[user] != 0, flags,
+                                 state->Gamepad.wButtons, state->Gamepad.bLeftTrigger)) return;
+    state->Gamepad.bRightTrigger = 0;
+    state->Gamepad.sThumbLX = state->Gamepad.sThumbLY = 0;
+    state->Gamepad.sThumbRX = state->Gamepad.sThumbRY = 0;
+    if (InterlockedCompareExchange(&guideShortcutLogged[user], 1, 0) == 0)
+        DbgPrint("[WirelessInput360] Guide alias Back+LT -> RS+Down user=%u mode=%u\n", user, flags);
+}
+
 DWORD XamInputGetStateHook(DWORD user, DWORD flags, XINPUT_STATE* input_state) {
+	const DWORD requestedUser = user;
 	DWORD status = XamInputGetStateDetour.GetOriginal<decltype(&XamInputGetStateHook)>()(user, flags, input_state);
 
 	if ((user & 0xFF) == 0xFF)
@@ -210,30 +239,19 @@ DWORD XamInputGetStateHook(DWORD user, DWORD flags, XINPUT_STATE* input_state) {
 	if (!input_state)
 		return status;
 
-	static DWORD lastPressTime = 0;
-	static const DWORD cooldownDuration = 1000;
-
 	if (status == ERROR_DEVICE_NOT_CONNECTED) {
         Wireless::Snapshot c; int slot;
         if (!FindController(user, c, slot)) return status;
         ButtonsReport b; memcpy(&b, c.report, sizeof(b));
         memset(&input_state->Gamepad, 0, sizeof(input_state->Gamepad));
 
-		// HUD is open.
-		if (XampInputRoutedToSysapp[c.user]) {
-			// 0x1 is used for titles, 0x0 is used by some offhosts and debug input.
-			if ((flags == 0x1) || (flags == 0x0)) {
-				return ERROR_SUCCESS;
-			}
-		}
+        const bool guide = XampInputRoutedToSysapp[c.user] != 0;
+        const bool shortcut = b.share && b.rx >= 128;
+        if (!Wireless::ForwardVirtualInput(guide, flags, shortcut))
+            return ERROR_SUCCESS;
 
-		if (b.ps) {
-			DWORD now = GetTickCount();
-			if (now - lastPressTime >= cooldownDuration) {
-				lastPressTime = now;
-				XamInputSendXenonButtonPress(user);
-			}
-		}
+		if (!(guide && flags == 0) && guideButtonPulse.Take(slot, c.user, c.generation))
+			XamInputSendXenonButtonPress(user);
 
 		if (b.cross)
 			input_state->Gamepad.wButtons |= XINPUT_GAMEPAD_A;
@@ -287,8 +305,12 @@ DWORD XamInputGetStateHook(DWORD user, DWORD flags, XINPUT_STATE* input_state) {
 		input_state->Gamepad.bLeftTrigger = b.rx;
 		input_state->dwPacketNumber = InterlockedIncrement(&packetNumbers[slot]);
 
+        ApplyGuideMenuShortcut(user, flags, input_state);
 		return ERROR_SUCCESS;
 	}
+    if (status == ERROR_SUCCESS && requestedUser < 4) {
+        ApplyGuideMenuShortcut(requestedUser, flags, input_state);
+    }
 	return status;
 }
 
